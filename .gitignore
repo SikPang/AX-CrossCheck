@@ -1,3 +1,59 @@
+# Python / uv
+__pycache__/
+*.py[cod]
+.venv/
+.ruff_cache/
+.pytest_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+*.egg-info/
+
+# React / Node.js
+node_modules/
+dist/
+.next/
+.vite/
+*.tsbuildinfo
+
+# Environment / Secrets
+.env
+.env.*
+!.env.example
+!.env.*.example
+secrets/
+*.pem
+*.key
+
+# Runtime data
+/logs/
+/uploads/
+/data/raw/
+/data/private/
+/data/generated/
+/postgres_data/
+/n8n_data/
+*.log
+
+# Playwright
+playwright-report/
+test-results/
+playwright/.auth/
+
+# IDE
+.idea/
+.vscode/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# AI local configuration
+AGENTS.md
+AGENTS.override.md
+CLAUDE.local.md
+.claude/settings.local.json
+
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[codz]
