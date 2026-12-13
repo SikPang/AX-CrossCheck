@@ -374,6 +374,24 @@ test("GPT failures return an MCP error and clear the result payload", async (t) 
   assert.equal(f.row().payload, null);
 });
 
+test("provider failures stay MCP errors and never contain a verified B result", async (t) => {
+  for (const status of ["authentication_failed", "usage_limit", "web_search_failed", "model_call_failed"]) {
+    const f = fixture(t);
+    const registered = await (await f.register(crosscheckArgs.question)).json();
+    const publicReply = f.crosscheck({ ...crosscheckArgs, test_question_id: registered.test_question_id });
+    await f.queued;
+    const publicJob = await (await f.claim(undefined, true)).json();
+    assert.equal((await f.complete({
+      ...receipt(publicJob), kind: "crosscheck", worker_elapsed_ms: 100, result: { status },
+    })).status, 200);
+    const mcp = (await (await publicReply).json()).result;
+    assert.equal(mcp.isError, true);
+    assert.equal(mcp.structuredContent.status, status);
+    assert.equal(mcp.structuredContent.answer, undefined);
+    assert.equal(f.row().payload, null);
+  }
+});
+
 test("cancel and pickup expiry both erase the encrypted GPT question", async (t) => {
   for (const cancelled of [true, false]) {
     const f = fixture(t);

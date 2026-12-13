@@ -144,7 +144,10 @@ class LocalWorkerTests(unittest.TestCase):
             "status": "b_complete", "answer": "synthetic answer", "citations": [],
             "sources": [{"url": "https://docs.python.org/3/library/asyncio.html"}],
             "metadata": {"model": "claude-sonnet-5-5", "requested_effort": "medium",
-                         "reported_effort": None, "web_search": True, "web_calls": [{"status": "completed"}],
+                         "reported_effort": None, "web_search": True,
+                         "web_calls": [{"action": "WebSearch", "status": "completed", "sources": [
+                             {"url": "https://docs.python.org/3/library/asyncio.html", "title": "asyncio"},
+                         ]}],
                          "output_tokens": 7, "elapsed_seconds": 0.5, "auth_method": "claude.ai",
                          "subscription_plan": "pro", "sdk_version": "0.2.192", "sdk_duration_ms": 400},
         }))
@@ -161,7 +164,30 @@ class LocalWorkerTests(unittest.TestCase):
         self.assertEqual(result["metadata"]["requested_effort"], "medium")
         self.assertIsNone(result["metadata"]["reported_effort"])
         self.assertEqual(result["metadata"]["web_calls"], 1)
+        self.assertTrue(result["metadata"]["web_evidence"]["search_performed"])
+        self.assertFalse(result["metadata"]["web_evidence"]["page_fetch_performed"])
+        self.assertEqual(result["metadata"]["web_evidence"]["claim_status"], "not_verified_by_worker")
         self.assertEqual(len(result["sources"]), 1)
+        self.assertIn("search_result", result["sources"][0]["evidence"])
+
+    @patch.object(local_worker.subprocess, "run")
+    def test_provider_failures_and_malformed_replies_do_not_escape_worker(self, spawn):
+        cases = [({"status": status}, status) for status in (
+            "authentication_failed", "usage_limit", "timeout", "web_search_failed",
+        )]
+        cases.extend([
+            ({"status": []}, "model_call_failed"),
+            ({"status": "b_complete", "answer": "answer"}, "model_call_failed"),
+            ({"status": "b_complete", "answer": " ", "metadata": {}}, "incomplete_response"),
+            ({"status": "b_complete", "answer": "answer", "metadata": {"model": "wrong-model"},
+              "citations": [], "sources": []}, "model_mismatch"),
+        ])
+        for response, status in cases:
+            with self.subTest(response=response):
+                spawn.reset_mock()
+                spawn.return_value = Mock(returncode=0, stdout=json.dumps(response))
+                self.assertEqual(run_provider(self.spec(), 90), {"status": status})
+                spawn.assert_called_once()
 
     @patch.object(local_worker.subprocess, "run")
     def test_preflight_routes_providers_and_rejects_unknown(self, spawn):

@@ -14,6 +14,8 @@ from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 from uuid import UUID, uuid4
 
+from web_evidence import summarize_web
+
 SITE = "https://crosscheck-sites-mcp-poc.royalelm256.chatgpt.site"
 HTTP_TIMEOUT = 5.0
 POLL_SECONDS = 2.0
@@ -183,22 +185,42 @@ def run_provider(data, budget):
         return {"status": "model_call_failed"}
     status = model_result.get("status")
     if status != "b_complete":
-        return {"status": status if status in PROVIDER_FAILURES else "model_call_failed"}
-    metadata = model_result["metadata"]
-    sources = {}
-    for item in model_result["citations"] + model_result["sources"]:
-        url = item.get("url", "")
-        if url.startswith(("https://", "http://")) and len(url) <= 4096:
-            sources.setdefault(url, {"url": url})
+        return {"status": status if isinstance(status, str) and status in PROVIDER_FAILURES else "model_call_failed"}
+    answer = model_result.get("answer")
+    if not isinstance(answer, str) or not answer.strip():
+        return {"status": "incomplete_response"}
+    metadata = model_result.get("metadata")
+    citations = model_result.get("citations")
+    provider_sources = model_result.get("sources")
+    if not isinstance(metadata, dict) or not isinstance(citations, list) or not isinstance(provider_sources, list):
+        return {"status": "model_call_failed"}
+    if metadata.get("model") != request["model"]:
+        return {"status": "model_mismatch"}
+    if metadata.get("requested_effort") != request["reasoning_effort"]:
+        return {"status": "reasoning_effort_mismatch"}
+    if metadata.get("reported_effort") not in (None, request["reasoning_effort"]):
+        return {"status": "reasoning_effort_mismatch"}
+    calls = metadata.get("web_calls")
+    if (
+        metadata.get("web_search") is not request["web_search"] or not isinstance(calls, list)
+        or any(not isinstance(call, dict)
+               or not isinstance(call.get("action"), str) or len(call["action"]) > 64
+               or not isinstance(call.get("status"), str) or len(call["status"]) > 64
+               or not isinstance(call.get("sources", []), list) for call in calls)
+    ):
+        return {"status": "model_call_failed"}
+    sources, web_evidence = summarize_web(calls, citations, provider_sources)
+    if request["web_search"] and (not calls or not sources or any(c["status"] != "completed" for c in calls)):
+        return {"status": "web_search_failed"}
     result = {
-        "status": "b_complete", "answer": model_result["answer"],
-        "sources": list(sources.values())[:24],
+        "status": "b_complete", "answer": answer,
+        "sources": sources,
         "metadata": {
             "provider": request["provider"], "requested_model": request["model"],
             "model": metadata["model"], "requested_effort": metadata["requested_effort"],
-            "reported_effort": metadata["reported_effort"], "web_search": metadata["web_search"],
-            "web_calls": len(metadata["web_calls"]), "output_tokens": metadata["output_tokens"],
-            "provider_elapsed_seconds": metadata["elapsed_seconds"],
+            "reported_effort": metadata.get("reported_effort"), "web_search": metadata["web_search"],
+            "web_calls": len(calls), "web_evidence": web_evidence, "output_tokens": metadata.get("output_tokens"),
+            "provider_elapsed_seconds": metadata.get("elapsed_seconds"),
             "input_fields": ["question", "context"],
             "stored": False if request["provider"] == "gpt" else None, "new_request": True,
             **{key: metadata[key] for key in ("auth_method", "subscription_plan", "sdk_version", "sdk_duration_ms")
@@ -206,8 +228,8 @@ def run_provider(data, budget):
         },
     }
     try:
-        size = len(json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
-    except UnicodeError:
+        size = len(json.dumps(result, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8"))
+    except (UnicodeError, ValueError):
         return {"status": "model_call_failed"}
     if size > MAX_RESULT_BYTES:
         return {"status": "response_too_large"}

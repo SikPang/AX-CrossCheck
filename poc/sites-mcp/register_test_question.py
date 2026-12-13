@@ -49,8 +49,11 @@ def chat_message(question, test_question_id, options, mode):
         "먼저 스스로 풀어 최초 답변을 작성한 뒤 CrossCheck Sites MCP PoC의 crosscheck 도구를 직접 한 번 호출해 줘.\n"
         "test_question_id, question, provider, model, reasoning_effort, web_search는 아래 값 그대로 쓰고 "
         "context는 빈 문자열, initial_answer는 네 최초 답변으로 지정해 줘.\n"
-        "같은 턴에 B의 답과 근거를 검증해 최종 답변, status, job_id, execution_id를 보여 줘. "
-        "실패하면 상태를 알려 줘. Shell이나 별도 HTTP 요청은 사용하지 마.\n\n" + block
+        "같은 턴에 B의 주장과 공식 근거를 검증해 최초 답변, B 답변, 최종 답변을 구분해 줘. "
+        "status, job_id, execution_id와 B의 web_evidence 검색·원문 조회 여부를 알려 줘. "
+        "A가 직접 확인한 출처는 실제 URL로 보여 주고, 확인하지 못한 주장은 미확인으로 표시해 줘. "
+        "도구가 실패하면 실패 상태를 밝히고 A 답변만 교차 검증 미완료로 표시해 줘. "
+        "Shell이나 별도 HTTP 요청은 사용하지 마.\n\n" + block
     )
 
 

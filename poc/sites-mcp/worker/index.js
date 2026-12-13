@@ -3,7 +3,7 @@ import { crosscheckTool } from "./crosscheck-contract.js";
 
 const MODERN = "2026-07-28";
 const LEGACY = "2025-11-25";
-const SERVER = { name: "crosscheck-sites-mcp-poc", version: "0.4.5" };
+const SERVER = { name: "crosscheck-sites-mcp-poc", version: "0.4.6" };
 const TOOLS = [
   {
     name: "ping",
