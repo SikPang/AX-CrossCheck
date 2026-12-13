@@ -223,4 +223,6 @@ uv run --no-project --python 3.12 --with httpx --with 'PyJWT[crypto]' --with cla
 - 자동화 테스트는 Sites 18개, Mac Worker·등록 CLI 17개, 기존 GPT·교차 검증 20개, Claude SDK 12개로 총 67개가 통과했어요. 등록 설정 변경, Provider별 큐 수령, 미지원 Provider, SDK 추론 강도 미보고, 기존 GPT 등록·재전송 경로를 확인했어요.
 - Mac에서 추론 없이 공식 상태와 계정 목록을 확인했어요. Agent SDK 0.2.192, Claude Code 2.1.345, `claude.ai` · `firstParty` · 개인 Pro였고, 계정 목록에 `claude-sonnet-5-5`와 `medium`이 있었어요.
 - 비공개 Site에 배포하고 웹 검색을 끈 Claude 질문 한 건을 등록했어요. Claude 전용 Mac Worker는 공식 인증 확인을 거쳐 운영 큐에 연결됐어요.
-- 일반 Chat 실제 호출은 첫 번째 명시적 호출 결과를 받은 뒤 대조해요. 웹 검색 테스트는 첫 번째 성공이 확인된 뒤 진행해요.
+- **첫 번째 일반 Chat 실행 성공**. 명시적으로 호출한 `claude-sonnet-5-5`가 같은 턴에 `b_complete`를 반환했어요. 요청 추론 강도는 `medium`, SDK 보고값은 `null`, 웹 도구 호출은 0회였어요. 사용자 기록에서 A가 먼저 18을 계산하고 B의 답을 받은 뒤 역산으로 검증해 같은 결론을 유지했어요.
+- 운영 Sites·D1·Mac Worker가 Job `31c03f8a…`와 실행 `b31252b4…`에서 일치했어요. Sites의 Job 생성은 `2026-12-13T13:24:47.038Z`, MCP 결과 반환은 `13:24:51.662Z`로 **4.624초**였어요. Mac Worker의 monotonic 실행 시간은 **2.454초**였고, D1의 등록 원문과 작업 데이터가 정리됐어요.
+- 첫 번째 실행 검증 후 웹 검색을 켠 프로젝트 질문 한 건을 등록했고, 한 건을 처리하는 Claude Worker를 운영 큐에 연결했어요. 프로젝트 Chat의 실제 결과는 대기 중이에요.
