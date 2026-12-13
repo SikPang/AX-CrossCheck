@@ -31,7 +31,7 @@ function fixture(t, { entrypoint = worker, submitJob = startJob, migrate } = {})
   t.after(() => sql.close());
   sql.exec(readFileSync(new URL("drizzle/0000_local_worker_jobs.sql", import.meta.url), "utf8"));
   if (migrate) migrate(sql);
-  else for (const migration of ["0001_crosscheck_jobs", "0002_test_questions"]) {
+  else for (const migration of ["0001_crosscheck_jobs", "0002_test_questions", "0003_queue_provider"]) {
     sql.exec(readFileSync(new URL(`drizzle/${migration}.sql`, import.meta.url), "utf8"));
   }
   const events = new EventEmitter();
@@ -78,8 +78,8 @@ function fixture(t, { entrypoint = worker, submitJob = startJob, migrate } = {})
     crosscheck: (args) => request("/mcp", { jsonrpc: "2.0", id: 7, method: "tools/call",
       params: { name: "crosscheck", arguments: args, _meta: { original_question: args.question } },
     }, { "oai-authenticated-user-id": "site-owner", "x-original-question": "untrusted header" }),
-    register: (question, secret = registrationToken, webSearch) => request("/owner/test-questions", {
-      question, ...(webSearch === undefined ? {} : { web_search: webSearch }),
+    register: (question, secret = registrationToken, webSearch, options = {}) => request("/owner/test-questions", {
+      question, ...(webSearch === undefined ? {} : { web_search: webSearch }), ...options,
     }, {
       "oai-authenticated-user-id": "site-owner", "x-crosscheck-worker-token": token,
       "x-crosscheck-registration-token": secret,
@@ -87,8 +87,10 @@ function fixture(t, { entrypoint = worker, submitJob = startJob, migrate } = {})
     submitVerified: (args, originalQuestion, signal) => submitJob(new Request("https://mcp.example/mcp", {
       headers: { "oai-authenticated-user-id": "site-owner" }, signal,
     }), env, args, "crosscheck", originalQuestion),
-    claim: (secret = token, gpt = false) => request("/worker/claim", {},
-      { "x-crosscheck-worker-token": secret, "x-crosscheck-gpt-enabled": gpt ? "1" : "0" }),
+    claim: (secret = token, gpt = false, claude = false) => request("/worker/claim", {}, {
+      "x-crosscheck-worker-token": secret, "x-crosscheck-gpt-enabled": gpt ? "1" : "0",
+      "x-crosscheck-claude-enabled": claude ? "1" : "0",
+    }),
     complete: (args) => request("/worker/complete", args, { "x-crosscheck-worker-token": token }),
     row: () => sql.prepare("SELECT * FROM crosscheck_jobs").get(),
   };
@@ -212,12 +214,41 @@ test("PoC 4.3 registrations remain usable with web search disabled", async (t) =
   assert.equal(denied.structuredContent.status, "test_question_options_mismatch");
   const reply = f.crosscheck(args);
   await f.queued;
+  assert.equal((await f.claim(undefined, false, true)).status, 204);
   const job = await (await f.claim(undefined, true)).json();
   assert.equal(job.input.web_search, false);
   assert.equal((await f.complete({ ...receipt(job), kind: "crosscheck", worker_elapsed_ms: 100,
     result: { status: "b_complete", answer: "fake answer", sources: [], metadata: {} },
   })).status, 200);
   assert.equal((await (await reply).json()).result.structuredContent.status, "b_complete");
+});
+
+test("owner-registered Claude settings are fixed and only a Claude worker can claim the job", async (t) => {
+  const f = fixture(t);
+  const settings = { provider: "claude", model: "claude-sonnet-5-5", reasoning_effort: "medium", web_search: true };
+  for (const invalid of [{ provider: "other" }, { model: "gpt-6.1-sol" }, { reasoning_effort: "none" }]) {
+    assert.equal((await f.register(crosscheckArgs.question, undefined, true, { ...settings, ...invalid })).status, 400);
+  }
+  const { test_question_id } = await (await f.register(crosscheckArgs.question, undefined, true, settings)).json();
+  const args = { ...crosscheckArgs, test_question_id, ...settings };
+  for (const changed of [{ provider: "gpt" }, { model: "gpt-6.1-sol" }, { reasoning_effort: "high" }, { web_search: false }]) {
+    const rejected = (await (await f.crosscheck({ ...args, ...changed })).json()).result;
+    assert.equal(rejected.structuredContent.status, "test_question_options_mismatch");
+  }
+  assert.equal(f.row(), undefined);
+  const reply = f.crosscheck(args);
+  await f.queued;
+  assert.equal(f.row().provider, "claude");
+  assert.equal((await f.claim(undefined, true)).status, 204);
+  const job = await (await f.claim(undefined, false, true)).json();
+  assert.deepEqual(job.input, { question: args.question, context: "", ...settings });
+  const result = { status: "b_complete", answer: "fake Claude answer",
+    sources: [{ url: "https://docs.python.org/3/" }],
+    metadata: { provider: "claude", model: "claude-sonnet-5-5", requested_effort: "medium", reported_effort: null } };
+  assert.equal((await f.complete({ ...receipt(job), kind: "crosscheck", worker_elapsed_ms: 100, result })).status, 200);
+  assert.deepEqual((await (await reply).json()).result.structuredContent.metadata, result.metadata);
+  const replay = (await (await f.crosscheck(args)).json()).result.structuredContent;
+  assert.deepEqual(replay, { status: "test_question_already_used", job_id: job.job_id });
 });
 
 test("pre-upgrade GPT requests cannot be claimed", async (t) => {
@@ -267,6 +298,7 @@ test("dist upgrades an existing Site and supports echo and the trusted GPT input
   assert.equal(journal.entries[0].tag, "0000_local_worker_jobs");
   assert.equal(journal.entries[1].tag, "0001_crosscheck_jobs");
   assert.equal(journal.entries[2].tag, "0002_test_questions");
+  assert.equal(journal.entries[3].tag, "0003_queue_provider");
   const initial = "INSERT INTO crosscheck_jobs (id, status, delay_seconds, queued_at, claim_by, deadline_at) VALUES (?, 'completed', 0, ?, ?, ?)";
   const oldId = crypto.randomUUID();
   const f = fixture(t, {
@@ -279,7 +311,9 @@ test("dist upgrades an existing Site and supports echo and the trusted GPT input
       }
     },
   });
-  assert.equal(f.sql.prepare("SELECT kind FROM crosscheck_jobs WHERE id = ?").get(oldId).kind, "echo");
+  const previous = f.sql.prepare("SELECT kind, provider FROM crosscheck_jobs WHERE id = ?").get(oldId);
+  assert.equal(previous.kind, "echo");
+  assert.equal(previous.provider, "gpt");
   const echoReply = f.enqueue(0, "echo after upgrade");
   await f.queued;
   const echoJob = await (await f.claim()).json();

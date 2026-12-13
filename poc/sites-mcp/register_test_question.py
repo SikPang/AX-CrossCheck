@@ -10,7 +10,14 @@ from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener
 
-from local_worker import HTTP_TIMEOUT, SITE, BlockRedirects, valid_uuid
+from local_worker import (
+    HTTP_TIMEOUT,
+    PROVIDER_MODELS,
+    REASONING_EFFORTS,
+    SITE,
+    BlockRedirects,
+    valid_uuid,
+)
 
 
 def read_question(path):
@@ -26,9 +33,9 @@ def read_question(path):
     return "\n".join(lines)
 
 
-def chat_message(question, test_question_id, web_search, mode):
+def chat_message(question, test_question_id, options, mode):
     payload = json.dumps({
-        "test_question_id": test_question_id, "question": question, "web_search": web_search,
+        "test_question_id": test_question_id, "question": question, **options,
     }, ensure_ascii=False, indent=2)
     # JSON keeps whitespace and line breaks unambiguous. Use a longer Markdown
     # fence if the question itself contains a run of backticks.
@@ -40,9 +47,8 @@ def chat_message(question, test_question_id, web_search, mode):
     return (
         "아래 JSON의 question을 질문 원문으로 사용해 줘. JSON 문자열을 디코딩한 줄바꿈과 공백을 그대로 유지해 줘.\n"
         "먼저 스스로 풀어 최초 답변을 작성한 뒤 CrossCheck Sites MCP PoC의 crosscheck 도구를 직접 한 번 호출해 줘.\n"
-        "test_question_id, question, web_search는 아래 값 그대로 쓰고 context는 빈 문자열, "
-        "initial_answer는 네 최초 답변으로 지정해 줘. provider=gpt, model=gpt-6.1-sol, "
-        "reasoning_effort=medium으로 실행해 줘.\n"
+        "test_question_id, question, provider, model, reasoning_effort, web_search는 아래 값 그대로 쓰고 "
+        "context는 빈 문자열, initial_answer는 네 최초 답변으로 지정해 줘.\n"
         "같은 턴에 B의 답과 근거를 검증해 최종 답변, status, job_id, execution_id를 보여 줘. "
         "실패하면 상태를 알려 줘. Shell이나 별도 HTTP 요청은 사용하지 마.\n\n" + block
     )
@@ -64,10 +70,18 @@ def main():
     parser.add_argument("--question-file", type=Path, help="Read the exact UTF-8 question from this file")
     parser.add_argument("--mode", choices=("explicit", "project"), default="explicit",
                         help="Generate explicit tool instructions or just the project JSON payload")
+    parser.add_argument("--provider", choices=PROVIDER_MODELS, default="gpt")
+    parser.add_argument("--model", help="Verified model ID for the selected provider")
+    parser.add_argument("--reasoning-effort", choices=REASONING_EFFORTS, default="medium")
     parser.add_argument("--web-search", action="store_true", help="Authorize web search for this registration")
     parser.add_argument("--copy", action="store_true", help="Also copy the message to the macOS clipboard")
     parser.add_argument("--credentials-json", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    model = PROVIDER_MODELS[args.provider] if args.model is None else args.model
+    if model != PROVIDER_MODELS[args.provider]:
+        parser.error(f"{args.provider} supports --model {PROVIDER_MODELS[args.provider]} in this PoC")
+    options = {"provider": args.provider, "model": model, "reasoning_effort": args.reasoning_effort,
+               "web_search": args.web_search}
     if not sys.stdin.isatty():
         print("registration_error: terminal_required", file=sys.stderr)
         return 1
@@ -95,7 +109,7 @@ def main():
         return 1
     request = Request(
         SITE + "/owner/test-questions",
-        data=json.dumps({"question": question, "web_search": args.web_search}, ensure_ascii=False).encode("utf-8"),
+        data=json.dumps({"question": question, **options}, ensure_ascii=False).encode("utf-8"),
         headers={
             "OAI-Sites-Authorization": f"Bearer {site_token}",
             "X-CrossCheck-Registration-Token": registration_token,
@@ -117,7 +131,7 @@ def main():
     except (URLError, OSError, ValueError, AttributeError, KeyError, UnicodeError):
         print("registration_error: request_failed", file=sys.stderr)
         return 1
-    message = chat_message(question, registration["test_question_id"], args.web_search, args.mode)
+    message = chat_message(question, registration["test_question_id"], options, args.mode)
     print(json.dumps(registration), file=sys.stderr)
     if args.copy and not copy_to_clipboard(message):
         print("clipboard_error: 아래 메시지를 직접 복사하세요.", file=sys.stderr)

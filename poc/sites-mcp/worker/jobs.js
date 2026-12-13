@@ -1,4 +1,6 @@
-import { independentInput, seal, unseal, validResult, validTestQuestion } from "./crosscheck-contract.js";
+import {
+  independentInput, OPTION_FIELDS, registrationOptions, seal, unseal, validResult, validTestQuestion,
+} from "./crosscheck-contract.js";
 
 const DELAYS = new Set([0, 10, 30, 60, 120]);
 const PICKUP_MS = 12_000;
@@ -133,12 +135,13 @@ export async function startRegisteredCrosscheck(request, env, args) {
     }
     const registered = await unseal(registration.question_payload, env.CROSSCHECK_WORKER_TOKEN,
       testQuestionId, "registered-question");
-    // PoC 4.3 registrations stored just the question and authorized no web search.
-    const { question, web_search: webSearch } = typeof registered === "string" ?
-      { question: registered, web_search: false } : registered;
+    // Pre-4.5 registrations use the same GPT defaults as the previous CLI.
+    const data = typeof registered === "string" ? { question: registered } : registered;
+    const { question } = data;
+    const options = registrationOptions(data);
     if (input.question !== question) return fail("test_question_mismatch");
-    if (input.web_search !== webSearch) return fail("test_question_options_mismatch");
-    return await startJob(request, env, input, "crosscheck", question, testQuestionId);
+    if (!options || OPTION_FIELDS.some((key) => input[key] !== options[key])) return fail("test_question_options_mismatch");
+    return await startJob(request, env, { ...input, ...options }, "crosscheck", question, testQuestionId);
   } catch {
     return fail("queue_unavailable");
   }
@@ -166,10 +169,11 @@ export async function startJob(request, env, args, kind, verifiedQuestion, testQ
       await seal(independent, env.CROSSCHECK_WORKER_TOKEN, id, "verified-request") : null;
     await expire(env.DB, now);
     const insert = `INSERT INTO crosscheck_jobs
-      (id, status, kind, payload, message, delay_seconds, queued_at, claim_by, deadline_at)
-      SELECT ?, 'queued', ?, ?, ?, ?, ?, ?, ?
+      (id, status, kind, payload, message, delay_seconds, queued_at, claim_by, deadline_at, provider)
+      SELECT ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?
       WHERE (SELECT COUNT(*) FROM crosscheck_jobs WHERE status IN ('queued', 'claimed')) < ?`;
-    const values = [id, kind, payload, message, delay, now, now + PICKUP_MS, now + PICKUP_MS + budget, MAX_PENDING];
+    const values = [id, kind, payload, message, delay, now, now + PICKUP_MS,
+      now + PICKUP_MS + budget, independent?.provider ?? "gpt", MAX_PENDING];
     let job;
     if (testQuestionId) {
       const [inserted] = await env.DB.batch([
@@ -189,7 +193,7 @@ export async function startJob(request, env, args, kind, verifiedQuestion, testQ
     }
     if (!job) return fail("queue_full");
     audit("crosscheck_job_queued", id, now, independent ?
-      { kind, initial_answer_supplied: true, web_search: independent.web_search,
+      { kind, provider: independent.provider, initial_answer_supplied: true, web_search: independent.web_search,
         ...(testQuestionId ? { test_question_id: testQuestionId } : {}) } : { delay_seconds: delay });
     return await waitForResult(env.DB, job, message, request.signal, env.CROSSCHECK_WORKER_TOKEN);
   } catch {
@@ -220,14 +224,16 @@ export async function registerTestQuestion(request, env) {
   }
   try {
     const { body, error } = await readLimitedJSON(request, 64 * 1024);
-    if (error || !body || Object.keys(body).some((key) => key !== "question" && key !== "web_search") ||
-        !validTestQuestion(body.question) || ("web_search" in body && typeof body.web_search !== "boolean")) {
+    if (error || !body || Object.keys(body).some((key) => key !== "question" && !OPTION_FIELDS.includes(key)) ||
+        !validTestQuestion(body.question)) {
       return json({ status: "invalid_arguments" }, error ?? 400);
     }
+    const options = registrationOptions(body);
+    if (!options) return json({ status: "invalid_arguments" }, 400);
     const now = Date.now();
     const id = crypto.randomUUID();
     const expiry = now + TEST_QUESTION_TTL_MS;
-    const payload = await seal({ question: body.question, web_search: body.web_search ?? false },
+    const payload = await seal({ question: body.question, ...options },
       env.CROSSCHECK_WORKER_TOKEN, id, "registered-question");
     await expire(env.DB, now);
     await query(env.DB, "INSERT INTO crosscheck_test_questions (id, question_payload, expires_at) VALUES (?, ?, ?)",
@@ -238,16 +244,17 @@ export async function registerTestQuestion(request, env) {
   }
 }
 
-async function claim(db, now, secret, gptEnabled) {
+async function claim(db, now, secret, gptEnabled, claudeEnabled) {
   await expire(db, now);
   // A claimed job is never queued again. Losing the claim response or crashing
   // makes the job time out without starting a second execution.
   const job = await query(db, `UPDATE crosscheck_jobs SET status = 'claimed', claimed_at = ?
     WHERE id = (SELECT id FROM crosscheck_jobs WHERE status = 'queued' AND claim_by > ?
-      AND (kind = 'echo' OR (? = 1 AND substr(payload, 1, ?) = ?))
+      AND (kind = 'echo' OR (substr(payload, 1, ?) = ? AND
+        ((provider = 'gpt' AND ? = 1) OR (provider = 'claude' AND ? = 1))))
       ORDER BY queued_at, id LIMIT 1)
     RETURNING id, kind, message, delay_seconds, deadline_at, payload`, now, now,
-  Number(gptEnabled), VERIFIED_REQUEST_PREFIX.length, VERIFIED_REQUEST_PREFIX).first();
+  VERIFIED_REQUEST_PREFIX.length, VERIFIED_REQUEST_PREFIX, Number(gptEnabled), Number(claudeEnabled)).first();
   if (!job) return new Response(null, { status: 204, headers: { "cache-control": "no-store" } });
   audit("crosscheck_job_claimed", job.id, now);
   const data = job.kind === "echo" ? { message: job.message, delay_seconds: job.delay_seconds } : {
@@ -335,7 +342,8 @@ export async function workerEndpoint(request, env, path) {
     const now = Date.now();
     const secret = env.CROSSCHECK_WORKER_TOKEN;
     return await (path === "/worker/claim" ?
-      claim(env.DB, now, secret, request.headers.get("x-crosscheck-gpt-enabled") === "1") :
+      claim(env.DB, now, secret, request.headers.get("x-crosscheck-gpt-enabled") === "1",
+        request.headers.get("x-crosscheck-claude-enabled") === "1") :
       complete(env.DB, request, secret));
   } catch {
     return json({ status: "queue_unavailable" }, 503);

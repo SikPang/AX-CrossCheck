@@ -13,7 +13,8 @@ from local_worker import (
     independent_request,
     process,
     run,
-    run_gpt,
+    run_provider,
+    verify_provider_login,
 )
 
 
@@ -37,7 +38,7 @@ class LocalWorkerTests(unittest.TestCase):
                          "reported_effort": "medium", "web_search": False, "web_calls": [],
                          "output_tokens": 1, "elapsed_seconds": 0.5},
         }))
-        self.assertEqual(run_gpt(self.spec(), 90), {"status": "model_call_failed"})
+        self.assertEqual(run_provider(self.spec(), 90), {"status": "model_call_failed"})
 
     def job(self, delay=10, remaining=30):
         return {
@@ -108,7 +109,7 @@ class LocalWorkerTests(unittest.TestCase):
         self.assertIsNone(independent_request({**spec, "context": "A draft marker"}))
         self.assertIsNone(independent_request({**spec, "initial_answer": "A draft marker"}))
         spawn.side_effect = TimeoutExpired("provider", 90)
-        result = run_gpt(spec, 90)
+        result = run_provider(spec, 90)
         self.assertEqual(result, {"status": "timeout"})
         spawn.assert_called_once()
         params = spawn.call_args.kwargs
@@ -120,7 +121,7 @@ class LocalWorkerTests(unittest.TestCase):
         self.assertEqual(params["timeout"], 90)
 
     @patch.object(local_worker, "audit")
-    @patch.object(local_worker, "run_gpt")
+    @patch.object(local_worker, "run_provider")
     @patch.object(local_worker.time, "sleep")
     def test_gpt_submission_retries_without_repeat_inference(self, _sleep, gpt, _audit):
         client = Mock(gpt_enabled=True)
@@ -135,6 +136,62 @@ class LocalWorkerTests(unittest.TestCase):
         self.assertEqual(first["execution_id"], second["execution_id"])
         self.assertEqual(first["result"], {"status": "timeout"})
         self.assertGreaterEqual(first["worker_elapsed_ms"], 0)
+
+    @patch.object(local_worker.subprocess, "run")
+    def test_claude_uses_only_original_input_and_preserves_requested_vs_reported_effort(self, spawn):
+        spec = {**self.spec(), "provider": "claude", "model": "claude-sonnet-5-5", "web_search": True}
+        spawn.return_value = Mock(returncode=0, stdout=json.dumps({
+            "status": "b_complete", "answer": "synthetic answer", "citations": [],
+            "sources": [{"url": "https://docs.python.org/3/library/asyncio.html"}],
+            "metadata": {"model": "claude-sonnet-5-5", "requested_effort": "medium",
+                         "reported_effort": None, "web_search": True, "web_calls": [{"status": "completed"}],
+                         "output_tokens": 7, "elapsed_seconds": 0.5, "auth_method": "claude.ai",
+                         "subscription_plan": "pro", "sdk_version": "0.2.192", "sdk_duration_ms": 400},
+        }))
+        with patch.dict(local_worker.os.environ, {"ANTHROPIC_API_KEY": "excluded", "CLAUDE_CODE_OAUTH_TOKEN": "excluded"}):
+            result = run_provider(spec, 90)
+        call_args = spawn.call_args.kwargs
+        request = json.loads(call_args["input"])
+        self.assertEqual(json.loads(request["prompt"]), {"question": spec["question"], "context": ""})
+        self.assertEqual(request["provider"], "claude")
+        self.assertNotIn("ANTHROPIC_API_KEY", call_args["env"])
+        self.assertNotIn("CLAUDE_CODE_OAUTH_TOKEN", call_args["env"])
+        self.assertEqual(result["metadata"]["provider"], "claude")
+        self.assertEqual(result["metadata"]["auth_method"], "claude.ai")
+        self.assertEqual(result["metadata"]["requested_effort"], "medium")
+        self.assertIsNone(result["metadata"]["reported_effort"])
+        self.assertEqual(result["metadata"]["web_calls"], 1)
+        self.assertEqual(len(result["sources"]), 1)
+
+    @patch.object(local_worker.subprocess, "run")
+    def test_preflight_routes_providers_and_rejects_unknown(self, spawn):
+        spawn.return_value = Mock(returncode=0)
+        verify_provider_login("gpt")
+        verify_provider_login("claude")
+        commands = [request.args[0][1:] for request in spawn.call_args_list]
+        self.assertTrue(commands[0][0].endswith("siwc_probe.py"))
+        self.assertEqual(commands[0][1], "models")
+        self.assertTrue(commands[1][0].endswith("claude_probe.py"))
+        self.assertEqual(commands[1][1], "status")
+        with self.assertRaisesRegex(WorkerError, "unsupported_provider"):
+            verify_provider_login("unknown")
+        spawn.return_value.returncode = 1
+        with self.assertRaisesRegex(WorkerError, "claude_auth_check_failed"):
+            verify_provider_login("claude")
+        self.assertEqual(spawn.call_count, 3)
+
+    @patch.object(local_worker, "run_provider")
+    def test_disabled_and_unknown_provider_never_execute(self, invoke):
+        gpt_only = SiteClient("test-service-secret", "a" * 64, gpt_enabled=True)
+        claude_only = SiteClient("test-service-secret", "a" * 64, claude_enabled=True)
+        self.assertNotIn("X-CrossCheck-Claude-Enabled", gpt_only._headers)
+        self.assertNotIn("X-CrossCheck-GPT-Enabled", claude_only._headers)
+        claude = {**self.spec(), "provider": "claude", "model": "claude-sonnet-5-5"}
+        job = {"job_id": str(uuid4()), "kind": "crosscheck", "seconds_remaining": 100}
+        for client, data in ((gpt_only, claude), (claude_only, self.spec()), (claude_only, {**claude, "provider": "other"})):
+            with self.assertRaisesRegex(WorkerError, "invalid_job"):
+                process(client, {**job, "input": data})
+        invoke.assert_not_called()
 
 
 if __name__ == "__main__":

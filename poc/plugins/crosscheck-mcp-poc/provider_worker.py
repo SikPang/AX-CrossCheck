@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 from dataclasses import asdict
+from importlib.metadata import version
 from pathlib import Path
 
 
@@ -142,7 +143,7 @@ def claude(request: dict) -> dict:
         cli = bundled_cli()
         with tempfile.TemporaryDirectory(prefix="crosscheck-poc4-claude-") as directory:
             try:
-                auth_status(cli, directory)
+                plan = auth_status(cli, directory)
             except ProbeError:
                 return {"status": "authentication_failed"}
             options = one_turn_options(
@@ -152,7 +153,7 @@ def claude(request: dict) -> dict:
                 effort=request["reasoning_effort"],
                 web=request["web_search"],
             )
-            options.system_prompt = request["instructions"]
+            options.system_prompt = f"{options.system_prompt}\n{request['instructions']}"
             answer, model = asyncio.run(
                 ask_with_effort(
                     options,
@@ -161,14 +162,19 @@ def claude(request: dict) -> dict:
                     web_search=request["web_search"],
                 )
             )
-        if model.resolved_model and answer.model != model.resolved_model:
+        if answer.model != (model.resolved_model or request["model"]):
             return {"status": "model_mismatch"}
-        return evidence(
+        result = evidence(
             answer,
             request,
             effort=answer.reported_effort,
             duration=time.monotonic() - start,
         )
+        result["metadata"].update(
+            auth_method="claude.ai", subscription_plan=plan,
+            sdk_version=version("claude-agent-sdk"), sdk_duration_ms=answer.sdk_duration_ms,
+        )
+        return result
     except (TimeoutError, subprocess.TimeoutExpired):
         return {"status": "timeout"}
     except ProbeError as error:
@@ -183,7 +189,9 @@ def main() -> None:
     root = Path(sys.argv[1]).resolve(strict=True)
     sys.path.insert(0, str(root))
     request = json.load(sys.stdin)
-    result = gpt(request) if request["provider"] == "gpt" else claude(request)
+    provider = request.get("provider") if isinstance(request, dict) else None
+    invoke = {"gpt": gpt, "claude": claude}.get(provider) if isinstance(provider, str) else None
+    result = invoke(request) if invoke is not None else {"status": "unsupported_provider"}
     print(json.dumps(result, ensure_ascii=True))
 
 

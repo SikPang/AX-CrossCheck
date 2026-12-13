@@ -3,8 +3,21 @@ const MAX_RESULT_BYTES = 120 * 1024;
 const textWithin = (value, bytes) => typeof value === "string" &&
   value.trim().length > 0 && !/[\uD800-\uDFFF]/u.test(value) && encoder.encode(value).length <= bytes;
 const EFFORTS = ["low", "medium", "high", "xhigh", "max"];
+const MODELS = new Map([["gpt", "gpt-6.1-sol"], ["claude", "claude-sonnet-5-5"]]);
+export const OPTION_FIELDS = ["provider", "model", "reasoning_effort", "web_search"];
 
 export const validTestQuestion = (value) => textWithin(value, 8192);
+
+export function validOptions({ provider, model, reasoning_effort, web_search }) {
+  return MODELS.has(provider) && MODELS.get(provider) === model &&
+    EFFORTS.includes(reasoning_effort) && typeof web_search === "boolean";
+}
+
+export function registrationOptions(input) {
+  const { provider = "gpt", model = MODELS.get(provider), reasoning_effort = "medium", web_search = false } = input;
+  const options = { provider, model, reasoning_effort, web_search };
+  return validOptions(options) ? options : null;
+}
 
 export const crosscheckTool = {
   name: "crosscheck",
@@ -16,8 +29,8 @@ export const crosscheckTool = {
       question: { type: "string", minLength: 1, maxLength: 8192 },
       context: { type: "string", const: "" },
       initial_answer: { type: "string", minLength: 1, maxLength: 16384 },
-      provider: { type: "string", enum: ["gpt"] },
-      model: { type: "string", enum: ["gpt-6.1-sol"] },
+      provider: { type: "string", enum: [...MODELS.keys()] },
+      model: { type: "string", enum: [...MODELS.values()] },
       reasoning_effort: { type: "string", enum: EFFORTS },
       web_search: { type: "boolean" },
     },
@@ -36,8 +49,7 @@ export function independentInput(args, verifiedQuestion) {
       args.question !== verifiedQuestion ||
       !textWithin(args.initial_answer, 16384) || typeof args.context !== "string" ||
       (args.context !== "" && (!textWithin(args.context, 4096) || !verifiedQuestion.includes(args.context))) ||
-      args.provider !== "gpt" || args.model !== "gpt-6.1-sol" ||
-      !EFFORTS.includes(args.reasoning_effort) || typeof args.web_search !== "boolean") return null;
+      !validOptions(args)) return null;
   const draft = normalizeForComparison(args.initial_answer);
   if (!draft || [verifiedQuestion, args.context].some((text) => normalizeForComparison(text).includes(draft))) {
     return null;

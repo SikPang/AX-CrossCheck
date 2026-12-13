@@ -164,8 +164,8 @@ Site 서비스 토큰과 등록 전용 토큰은 숨김 입력으로 받아요. 
 
 ```text
 사용자 메시지에 test_question_id, question, web_search가 들어 있는 등록 JSON이 있으면 question만 질문으로 사용하고 먼저 독립적으로 풀어 최초 답변을 작성해 줘.
-그다음 CrossCheck Sites MCP PoC의 crosscheck를 직접 한 번 호출해 줘. JSON을 디코딩한 question의 공백과 줄바꿈은 그대로 유지해 줘. test_question_id와 web_search도 받은 값을 그대로 써 줘.
-context는 빈 문자열, initial_answer는 네 최초 답변, provider=gpt, model=gpt-6.1-sol, reasoning_effort=medium으로 지정해 줘.
+그다음 CrossCheck Sites MCP PoC의 crosscheck를 직접 한 번 호출해 줘. JSON을 디코딩한 question의 공백과 줄바꿈은 그대로 유지해 줘. test_question_id, provider, model, reasoning_effort, web_search는 JSON 값 그대로 전달해 줘.
+context는 빈 문자열, initial_answer는 네 최초 답변으로 지정해 줘. 이전 형식의 JSON에 Provider 설정이 없다면 provider=gpt, model=gpt-6.1-sol, reasoning_effort=medium을 사용해 줘.
 B의 주장과 근거를 확인한 뒤 같은 턴에 최종 답변, status, job_id, execution_id를 보여 줘.
 오류가 나면 상태를 알려 줘. 등록 JSON이 없으면 보통 질문으로 답하고 crosscheck를 호출하지 마. Shell이나 별도 HTTP 요청은 사용하지 마.
 ```
@@ -199,3 +199,28 @@ B의 주장과 근거를 확인한 뒤 같은 턴에 최종 답변, status, job_
 
 - 사용 기한이 지난 등록 및 Job의 내용 정리는 후속 요청이 실행해요. 트래픽이 없으면 물리적 정리가 늦어질 수 있어요. 플랫폼의 DB 보존 정책까지 포함한 삭제 기한은 별도로 검증해야 해요.
 - MCP 요청 중단은 Worker가 취소 신호를 관측할 때만 즉시 처리돼요. 이미 Mac에서 시작된 GPT 호출은 독립적인 실행 기한까지 진행될 수 있어요. 정식 구현에서는 취소 상태의 전파와 공급자에서 실제 실행이 멈췄는지 확인하는 경로가 필요해요.
+
+## PoC 4.5 · Claude Agent B
+
+등록 CLI에서 `--provider gpt|claude`, `--model`, `--reasoning-effort`, `--web-search`를 선택해요. Provider와 모델을 생략하면 기존 GPT 기본값을 사용해요. PoC 대상은 GPT의 `gpt-6.1-sol`과 Claude의 `claude-sonnet-5-5`예요. 두 모델은 `low`, `medium`, `high`, `xhigh`, `max`를 등록할 수 있고 실제 요청 전 구독 계정 목록에서도 다시 확인해요. 등록된 네 가지 설정 중 하나라도 도구 인자와 다르면 `test_question_options_mismatch`로 끝나요. 미지원 Provider로 등록할 수 없고, Worker는 활성화한 Provider의 Job만 수령해요.
+
+Claude는 기존 Mac PoC 전용 OAuth 프로필과 Python Agent SDK 0.2.192를 사용해요. SDK는 매번 새 세션을 열고, 기존 빈 MCP 및 설정 격리를 유지해요. 웹 검색을 켜면 PoC 2에서 검증한 `WebSearch`와 Python 공식 도메인의 `WebFetch` 범위를 사용해요. A 초안은 큐와 두 Provider의 요청에 포함되지 않아요. 도구 결과는 요청한 추론 강도와 SDK가 보고한 값을 분리하고, SDK 미보고 시 `reported_effort`가 `null`이에요. [Claude 구독 SDK 안내](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan) · [Python Agent SDK](https://code.claude.com/docs/en/agent-sdk/python)
+
+### 실제 일반 Chat 검증 순서
+
+Claude의 추가 사용량 크레딧을 끈 상태에서 Mac Worker를 켜요. Worker는 큐 조회 전에 활성화한 Provider의 공식 로그인 상태를 확인해요. GPT도 함께 처리하려면 `--enable-gpt --plan-credits-disabled`를 추가해요.
+
+```sh
+uv run --no-project --python 3.12 --with httpx --with 'PyJWT[crypto]' --with claude-agent-sdk==0.2.192 \
+  python poc/sites-mcp/local_worker.py --enable-claude --usage-credits-disabled --idle-timeout 900
+```
+
+1. `python3 poc/sites-mcp/register_test_question.py --provider claude --reasoning-effort medium --copy`로 비민감 질문을 등록해요. 새 일반 Chat에 Sites 플러그인을 첨부하고 생성된 메시지를 한 번 보내요. `b_complete`, 실제 모델, 추론 강도 요청값과 보고값, Job ID와 실행 ID를 확인해요.
+2. 첫 번째 실행의 운영 로그를 대조한 뒤에만 `python3 poc/sites-mcp/register_test_question.py --provider claude --reasoning-effort medium --web-search --mode project --copy`로 새 질문을 등록해요. 위의 Provider 값을 따르는 프로젝트 지침을 저장하고, 새 프로젝트 Chat에 JSON을 한 번 보내요. 웹 도구 실행과 반환 출처를 확인해요.
+
+### 검증 기록
+
+- 자동화 테스트는 Sites 18개, Mac Worker·등록 CLI 17개, 기존 GPT·교차 검증 20개, Claude SDK 12개로 총 67개가 통과했어요. 등록 설정 변경, Provider별 큐 수령, 미지원 Provider, SDK 추론 강도 미보고, 기존 GPT 등록·재전송 경로를 확인했어요.
+- Mac에서 추론 없이 공식 상태와 계정 목록을 확인했어요. Agent SDK 0.2.192, Claude Code 2.1.345, `claude.ai` · `firstParty` · 개인 Pro였고, 계정 목록에 `claude-sonnet-5-5`와 `medium`이 있었어요.
+- 비공개 Site에 배포하고 웹 검색을 끈 Claude 질문 한 건을 등록했어요. Claude 전용 Mac Worker는 공식 인증 확인을 거쳐 운영 큐에 연결됐어요.
+- 일반 Chat 실제 호출은 첫 번째 명시적 호출 결과를 받은 뒤 대조해요. 웹 검색 테스트는 첫 번째 성공이 확인된 뒤 진행해요.

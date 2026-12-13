@@ -31,9 +31,11 @@ class QuestionRegistrationTests(unittest.TestCase):
 
     def test_modes_keep_identical_json_and_project_has_no_explicit_call(self):
         question = MULTILINE + "\n`````"
-        expected = {"test_question_id": QUESTION_ID, "question": question, "web_search": True}
-        explicit = register.chat_message(question, QUESTION_ID, True, "explicit")
-        project = register.chat_message(question, QUESTION_ID, True, "project")
+        options = {"provider": "claude", "model": "claude-sonnet-5-5", "reasoning_effort": "medium",
+                   "web_search": True}
+        expected = {"test_question_id": QUESTION_ID, "question": question, **options}
+        explicit = register.chat_message(question, QUESTION_ID, options, "explicit")
+        project = register.chat_message(question, QUESTION_ID, options, "project")
         self.assertEqual(extract_payload(explicit), expected)
         self.assertEqual(extract_payload(project), expected)
         self.assertIn("crosscheck 도구를 직접 한 번 호출", explicit)
@@ -72,8 +74,10 @@ class QuestionRegistrationTests(unittest.TestCase):
         ):
             self.assertEqual(register.main(), 0)
         request = build.return_value.open.call_args.args[0]
-        self.assertEqual(json.loads(request.data), {"question": MULTILINE, "web_search": True})
-        self.assertEqual(extract_payload(stdout.getvalue())["question"], MULTILINE)
+        expected = {"question": MULTILINE, "provider": "gpt", "model": "gpt-6.1-sol",
+                    "reasoning_effort": "medium", "web_search": True}
+        self.assertEqual(json.loads(request.data), expected)
+        self.assertEqual(extract_payload(stdout.getvalue()), {**expected, "test_question_id": QUESTION_ID})
         self.assertIn(QUESTION_ID, stderr.getvalue())
         self.assertNotIn(site_token, stdout.getvalue() + stderr.getvalue())
         self.assertNotIn(owner_token, stdout.getvalue() + stderr.getvalue())
