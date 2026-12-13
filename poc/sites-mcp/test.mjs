@@ -23,7 +23,7 @@ test("both discovery paths advertise the diagnostic tools and local worker echo"
   assert.equal((await (await post("initialize")).json()).result.protocolVersion, "2025-11-25");
   const list = (await (await post("tools/list", {}, { "mcp-protocol-version": version })).json()).result;
   assert.equal(list.resultType, "complete");
-  assert.deepEqual(list.tools.map(({ name }) => name), ["ping", "echo", "local_worker_echo"]);
+  assert.deepEqual(list.tools.map(({ name }) => name), ["ping", "echo", "local_worker_echo", "crosscheck"]);
 });
 
 function fixture(t, { entrypoint = worker, submitJob = startJob, migrate } = {}) {
@@ -31,24 +31,38 @@ function fixture(t, { entrypoint = worker, submitJob = startJob, migrate } = {})
   t.after(() => sql.close());
   sql.exec(readFileSync(new URL("drizzle/0000_local_worker_jobs.sql", import.meta.url), "utf8"));
   if (migrate) migrate(sql);
-  else sql.exec(readFileSync(new URL("drizzle/0001_crosscheck_jobs.sql", import.meta.url), "utf8"));
+  else for (const migration of ["0001_crosscheck_jobs", "0002_test_questions"]) {
+    sql.exec(readFileSync(new URL(`drizzle/${migration}.sql`, import.meta.url), "utf8"));
+  }
   const events = new EventEmitter();
   const queued = once(events, "queued");
   const logger = t.mock.method(console, "info", (raw) => {
     if (JSON.parse(raw).event === "crosscheck_job_queued") events.emit("queued");
   });
   const token = "a".repeat(64);
+  const registrationToken = "b".repeat(64);
   const env = {
     CROSSCHECK_WORKER_TOKEN: token,
+    CROSSCHECK_REGISTRATION_TOKEN: registrationToken,
     DB: {
       prepare: (statement) => ({ bind: (...args) => ({
         first: async () => sql.prepare(statement).get(...args),
         run: async () => sql.prepare(statement).run(...args),
         sql: statement, args,
       }) }),
-      batch: async (statements) => statements.map(({ sql: statement, args }) => ({
-        results: sql.prepare(statement).all(...args),
-      })),
+      batch: async (statements) => {
+        sql.exec("BEGIN");
+        try {
+          const results = statements.map(({ sql: statement, args }) => ({
+            results: sql.prepare(statement).all(...args),
+          }));
+          sql.exec("COMMIT");
+          return results;
+        } catch (error) {
+          sql.exec("ROLLBACK");
+          throw error;
+        }
+      },
     },
   };
   const request = (path, body, headers, signal) => entrypoint.fetch(new Request("https://mcp.example" + path, {
@@ -64,6 +78,10 @@ function fixture(t, { entrypoint = worker, submitJob = startJob, migrate } = {})
     crosscheck: (args) => request("/mcp", { jsonrpc: "2.0", id: 7, method: "tools/call",
       params: { name: "crosscheck", arguments: args, _meta: { original_question: args.question } },
     }, { "oai-authenticated-user-id": "site-owner", "x-original-question": args.question }),
+    register: (question, secret = registrationToken) => request("/owner/test-questions", { question }, {
+      "oai-authenticated-user-id": "site-owner", "x-crosscheck-worker-token": token,
+      "x-crosscheck-registration-token": secret,
+    }),
     submitVerified: (args, originalQuestion, signal) => submitJob(new Request("https://mcp.example/mcp", {
       headers: { "oai-authenticated-user-id": "site-owner" }, signal,
     }), env, args, "crosscheck", originalQuestion),
@@ -97,6 +115,62 @@ test("MCP identity, arguments, and metadata cannot attest the original question"
   assert.equal((await f.submitVerified(rewritten, crosscheckArgs.question)).status, "invalid_arguments");
   assert.equal(f.row(), undefined);
   assert.equal(f.logger.mock.callCount(), 0);
+});
+
+test("owner registration needs its own credential and an expired question cannot enqueue", async (t) => {
+  const f = fixture(t);
+  assert.equal((await f.register(crosscheckArgs.question, "")).status, 401);
+  assert.equal((await f.register(crosscheckArgs.question, "a".repeat(64))).status, 401);
+  const created = await f.register(crosscheckArgs.question);
+  assert.equal(created.status, 201);
+  const { test_question_id } = await created.json();
+  const prior = f.sql.prepare("SELECT question_payload FROM crosscheck_test_questions").get();
+  assert.ok(prior.question_payload);
+  assert.ok(!prior.question_payload.includes(crosscheckArgs.question));
+  f.sql.prepare("UPDATE crosscheck_test_questions SET expires_at = ?").run(Date.now() - 1);
+  const result = (await (await f.crosscheck({ ...crosscheckArgs, test_question_id })).json()).result;
+  assert.equal(result.structuredContent.status, "test_question_expired");
+  assert.equal(f.sql.prepare("SELECT question_payload FROM crosscheck_test_questions").get().question_payload, null);
+  assert.equal(f.row(), undefined);
+});
+
+test("registered original is enforced and concurrent retries share a single job", async (t) => {
+  const f = fixture(t);
+  const { test_question_id } = await (await f.register(crosscheckArgs.question)).json();
+  const args = { ...crosscheckArgs, test_question_id };
+  const changed = (await (await f.crosscheck({
+    ...args, question: args.question + " It is 42.",
+  })).json()).result;
+  assert.equal(changed.structuredContent.status, "test_question_mismatch");
+  for (const change of [{ context: "original" }, { web_search: true }]) {
+    const rejected = (await (await f.crosscheck({ ...args, ...change })).json()).result;
+    assert.equal(rejected.structuredContent.status, "invalid_arguments");
+  }
+  assert.equal(f.row(), undefined);
+
+  const replies = [f.crosscheck(args), f.crosscheck(args)];
+  await f.queued;
+  const job = await (await f.claim(undefined, true)).json();
+  assert.deepEqual(job.input, { question: crosscheckArgs.question, context: "", provider: "gpt",
+    model: "gpt-6.1-sol", reasoning_effort: "medium", web_search: false });
+  assert.deepEqual(
+    { ...f.sql.prepare("SELECT job_id, question_payload FROM crosscheck_test_questions").get() },
+    { job_id: job.job_id, question_payload: null },
+  );
+  const result = { status: "b_complete", answer: "fake answer", sources: [], metadata: {} };
+  const complete = { ...receipt(job), kind: "crosscheck", worker_elapsed_ms: 50, result };
+  assert.equal((await f.complete({ ...complete, result: { ...result, job_id: crypto.randomUUID(),
+    execution_id: crypto.randomUUID(), completed_at: "fake" },
+  })).status, 400);
+  assert.equal((await f.complete(complete)).status, 200);
+  const responses = await Promise.all(replies.map(async (reply) => (await (await reply).json()).result.structuredContent));
+  const first = responses.find((r) => r.status === "b_complete");
+  const retry = responses.find((r) => r.status === "test_question_already_used");
+  assert.equal(first.job_id, job.job_id);
+  assert.equal(first.execution_id, complete.execution_id);
+  assert.equal(retry.job_id, job.job_id);
+  assert.equal(f.sql.prepare("SELECT COUNT(*) AS total FROM crosscheck_jobs").get().total, 1);
+  assert.equal((await f.claim(undefined, true)).status, 204);
 });
 
 test("pre-upgrade GPT requests cannot be claimed", async (t) => {
@@ -145,6 +219,7 @@ test("dist upgrades an existing Site and supports echo and the trusted GPT input
   const journal = JSON.parse(readFileSync(new URL("meta/_journal.json", migrations), "utf8"));
   assert.equal(journal.entries[0].tag, "0000_local_worker_jobs");
   assert.equal(journal.entries[1].tag, "0001_crosscheck_jobs");
+  assert.equal(journal.entries[2].tag, "0002_test_questions");
   const initial = "INSERT INTO crosscheck_jobs (id, status, delay_seconds, queued_at, claim_by, deadline_at) VALUES (?, 'completed', 0, ?, ?, ?)";
   const oldId = crypto.randomUUID();
   const f = fixture(t, {

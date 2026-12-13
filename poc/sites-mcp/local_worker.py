@@ -75,10 +75,11 @@ class SiteClient:
         self._opener = build_opener(ProxyHandler({}), BlockRedirects())
 
     def _post(self, path, payload, timeout=HTTP_TIMEOUT):
-        request = Request(
-            SITE + path, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-            headers=self._headers, method="POST",
-        )
+        try:
+            data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        except UnicodeError:
+            raise WorkerError("invalid_payload") from None
+        request = Request(SITE + path, data=data, headers=self._headers, method="POST")
         try:
             with self._opener.open(request, timeout=timeout) as response:
                 if response.status == 204:
@@ -176,7 +177,11 @@ def run_gpt(data, budget):
             "input_fields": ["question", "context"], "stored": False, "new_request": True,
         },
     }
-    if len(json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) > MAX_RESULT_BYTES:
+    try:
+        size = len(json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    except UnicodeError:
+        return {"status": "model_call_failed"}
+    if size > MAX_RESULT_BYTES:
         return {"status": "response_too_large"}
     return result
 

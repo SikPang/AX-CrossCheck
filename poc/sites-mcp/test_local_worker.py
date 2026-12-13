@@ -18,6 +18,27 @@ from local_worker import (
 
 
 class LocalWorkerTests(unittest.TestCase):
+    @patch.object(local_worker, "audit")
+    @patch.object(local_worker.time, "sleep")
+    def test_invalid_unicode_submission_does_not_stop_polling(self, _sleep, audit):
+        site = SiteClient("test-service-secret", "a" * 64)
+        site._opener = Mock()
+        site.claim = Mock(side_effect=[{**self.job(delay=0), "message": "\ud800"}, None, WorkerError("access_rejected")])
+        self.assertEqual(run(site, idle_timeout=20, once=False), 1)
+        self.assertEqual(site.claim.call_count, 3)
+        site._opener.open.assert_not_called()
+        self.assertTrue(any(item.kwargs.get("status") == "invalid_payload" for item in audit.call_args_list))
+
+    @patch.object(local_worker.subprocess, "run")
+    def test_invalid_unicode_in_provider_result_returns_model_error(self, spawn):
+        spawn.return_value = Mock(returncode=0, stdout=json.dumps({
+            "status": "b_complete", "answer": "\ud800", "sources": [], "citations": [],
+            "metadata": {"model": "gpt-6.1-sol", "requested_effort": "medium",
+                         "reported_effort": "medium", "web_search": False, "web_calls": [],
+                         "output_tokens": 1, "elapsed_seconds": 0.5},
+        }))
+        self.assertEqual(run_gpt(self.spec(), 90), {"status": "model_call_failed"})
+
     def job(self, delay=10, remaining=30):
         return {
             "job_id": str(uuid4()), "message": "한글 🧪", "delay_seconds": delay,

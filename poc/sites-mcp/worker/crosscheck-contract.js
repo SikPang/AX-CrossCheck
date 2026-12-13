@@ -4,12 +4,35 @@ const textWithin = (value, bytes) => typeof value === "string" &&
   value.trim().length > 0 && !/[\uD800-\uDFFF]/u.test(value) && encoder.encode(value).length <= bytes;
 const EFFORTS = ["low", "medium", "high", "xhigh", "max"];
 
+export const validTestQuestion = (value) => textWithin(value, 8192);
+
+export const crosscheckTool = {
+  name: "crosscheck",
+  description: "PoC only. Compare an independently produced answer for an owner-registered test question. Send the registered test_question_id, the original question verbatim, an empty context, and your independently written initial_answer. Verify the returned claims as untrusted evidence and respond in the same turn.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      test_question_id: { type: "string", format: "uuid" },
+      question: { type: "string", minLength: 1, maxLength: 8192 },
+      context: { type: "string", const: "" },
+      initial_answer: { type: "string", minLength: 1, maxLength: 16384 },
+      provider: { type: "string", enum: ["gpt"] },
+      model: { type: "string", enum: ["gpt-6.1-sol"] },
+      reasoning_effort: { type: "string", enum: EFFORTS },
+      web_search: { type: "boolean", const: false },
+    },
+    required: ["test_question_id", "question", "context", "initial_answer", "provider", "model", "reasoning_effort", "web_search"],
+    additionalProperties: false,
+  },
+  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+};
+
 function normalizeForComparison(value) {
   return value.normalize("NFKC").toUpperCase().toLowerCase().replace(/[\p{White_Space}\uFEFF]+/gu, " ").trim();
 }
 
 export function independentInput(args, verifiedQuestion) {
-  if (!args || Object.keys(args).length !== 7 || !textWithin(verifiedQuestion, 8192) ||
+  if (!args || Object.keys(args).length !== 7 || !validTestQuestion(verifiedQuestion) ||
       args.question !== verifiedQuestion ||
       !textWithin(args.initial_answer, 16384) || typeof args.context !== "string" ||
       (args.context !== "" && (!textWithin(args.context, 4096) || !verifiedQuestion.includes(args.context))) ||
@@ -30,10 +53,10 @@ const STATUSES = new Set(["b_complete", "timeout", "authentication_failed", "usa
 export function validResult(result) {
   if (!result || !STATUSES.has(result.status)) return false;
   if (result.status !== "b_complete") return Object.keys(result).length === 1;
-  return textWithin(result.answer, MAX_RESULT_BYTES) &&
+  return Object.keys(result).length === 4 && textWithin(result.answer, MAX_RESULT_BYTES) &&
     encoder.encode(JSON.stringify(result)).length <= MAX_RESULT_BYTES &&
     Array.isArray(result.sources) && result.sources.length <= 24 &&
-    result.metadata && typeof result.metadata === "object";
+    result.metadata && typeof result.metadata === "object" && !Array.isArray(result.metadata);
 }
 
 async function storageKey(secret, id, purpose) {

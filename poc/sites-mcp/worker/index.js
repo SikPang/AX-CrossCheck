@@ -1,8 +1,9 @@
-import { readLimitedJSON, startJob, workerEndpoint } from "./jobs.js";
+import { readLimitedJSON, registerTestQuestion, startJob, startRegisteredCrosscheck, workerEndpoint } from "./jobs.js";
+import { crosscheckTool } from "./crosscheck-contract.js";
 
 const MODERN = "2026-07-28";
 const LEGACY = "2025-11-25";
-const SERVER = { name: "crosscheck-sites-mcp-poc", version: "0.3.1" };
+const SERVER = { name: "crosscheck-sites-mcp-poc", version: "0.4.3" };
 const TOOLS = [
   {
     name: "ping",
@@ -35,6 +36,7 @@ const TOOLS = [
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   },
+  crosscheckTool,
 ];
 
 function response(id, result) {
@@ -87,6 +89,9 @@ export default {
     if (pathname === "/worker/claim" || pathname === "/worker/complete") {
       return workerEndpoint(request, env, pathname);
     }
+    if (pathname === "/owner/test-questions") {
+      return registerTestQuestion(request, env);
+    }
     if (pathname !== "/mcp") return new Response("Not found", { status: 404 });
     if (request.method !== "POST") {
       return new Response(null, { status: 405, headers: { allow: "POST" } });
@@ -127,10 +132,9 @@ export default {
         return response(id, modern ? { resultType: "complete", tools: TOOLS } : { tools: TOOLS });
       case "tools/call":
         if (params.name === "local_worker_echo" || params.name === "crosscheck") {
-          const kind = params.name === "crosscheck" ? "crosscheck" : "echo";
-          // Sites verifies caller identity, but its MCP request does not supply an
-          // authoritative copy of the original user message.
-          const result = await startJob(request, env, params.arguments, kind);
+          const result = params.name === "crosscheck" ?
+            await startRegisteredCrosscheck(request, env, params.arguments) :
+            await startJob(request, env, params.arguments, "echo");
           return response(id, {
             ...(modern ? { resultType: "complete" } : {}),
             ...(result.status === "completed" || result.status === "b_complete" ? {} : { isError: true }),

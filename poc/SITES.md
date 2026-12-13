@@ -73,9 +73,9 @@ Worker가 시작되지 않으면 수령 기한 12초에 `worker_unavailable`로 
 - Sites Worker 테스트 6개와 Python Worker 테스트 5개를 통과했어요. 기존 GPT·교차 검증 테스트 20개와 Claude 테스트 12개도 통과했어요.
 - 운영 대기 시간 검증은 일반 Chat의 반환 결과와 Sites·Mac의 Job ID를 대조해요. 개별 실행 기록은 로컬에 보관해요. 이 실험은 일반 Chat의 공식 대기 상한을 정하지 않아요.
 
-## PoC 4 · GPT Agent B
+## PoC 4 · 일반 질문의 원문 확인
 
-일반 Chat의 `crosscheck` 호출은 보류 상태예요. 현재 Sites MCP 계약에서는 호출자 신원과 도구 인자를 받을 수 있지만, 이번 턴의 사용자 원문을 호스트가 확인해서 별도로 전달하는 경로는 확인하지 못했어요. 그래서 `tools/list`에 `crosscheck`를 노출하지 않고, 이전 목록으로 도구가 호출되면 Job 생성 전에 `original_question_unverified`를 반환해요. [공식 플러그인 요청 메타데이터](https://developers.openai.com/plugins/reference)
+일반 Chat의 미등록 질문은 보류 상태예요. 현재 Sites MCP 계약에서는 호출자 신원과 도구 인자를 받을 수 있지만, 이번 턴의 사용자 원문을 호스트가 확인해서 별도로 전달하는 경로는 확인하지 못했어요. 도구 호출에 사전 등록 ID가 없으면 Job 생성 전에 `original_question_unverified`를 반환해요. [공식 플러그인 요청 메타데이터](https://developers.openai.com/plugins/reference)
 
 내부 큐 경로는 별도로 검증된 원문이 들어왔을 때만 열려요. 도구 인자의 `question`이 그 원문과 정확히 일치해야 하고, B 질문은 검증된 원문에서 가져와요. 맥락은 빈 문자열이나 검증된 원문의 정확한 발췌만 받아요. 초안 중복 검사도 적용해요. 배포 이전에 출처 확인 없이 큐에 들어간 GPT Job은 Mac으로 전달하지 않아요.
 
@@ -86,3 +86,45 @@ D1에는 GPT 작업의 입력과 결과를 필요한 동안만 암호화해 저�
 ### 검증
 
 일반 Chat에서 `ping`, `echo`, `local_worker_echo`는 위 절차대로 사용할 수 있어요. GPT 공급자 실호출은 [PoC 1 CLI](siwc_probe.py)로 별도 검증할 수 있어요. 일반 Chat의 단일 턴 교차 검증은 호스트가 확인한 원문을 받는 연결이 마련된 뒤 재개해요.
+
+## PoC 4.3 · 사전 등록 테스트 질문
+
+`crosscheck`는 소유자가 별도로 등록한 합성 질문 한 건을 검증할 때만 사용할 수 있어요. 일반 Chat에서 모델이 넘긴 `question`을 등록 원문과 정확히 비교하고, B의 질문은 등록 원문에서 가져와요. 맥락은 비워 두고 웹 검색을 끈 상태로 진행해요. A 초안은 필수 입력이며 B와 D1으로 전달하지 않아요. 이 경로는 미등록 질문의 원문 출처와 자동 교차 검증을 검증하지 않아요.
+
+### Mac에서 등록 및 Worker 실행
+
+소유자가 비공개 Site의 서비스 토큰과 별도 등록 비밀값을 준비해요. 등록 비밀값은 Sites의 `CROSSCHECK_REGISTRATION_TOKEN`에 설정하는 64자리 소문자 16진수예요. MCP와 Mac Worker용 토큰은 등록 권한이 없어요. 등록은 테스트 질문 한 건을 15분 동안 활성화하고, 성공한 큐 등록에서 원문을 삭제해요. 재시도 결과에 기존 Job ID가 있다면 새 추론은 시작되지 않아요.
+
+```sh
+python3 poc/sites-mcp/register_test_question.py
+
+uv run --no-project --python 3.12 --with httpx --with 'PyJWT[crypto]' \
+  python poc/sites-mcp/local_worker.py --enable-gpt --plan-credits-disabled --idle-timeout 900
+```
+
+등록 CLI는 Site 서비스 토큰과 등록 전용 토큰을, Worker는 Site 서비스 토큰과 Worker 전용 토큰을 각각 숨김 입력으로 받아요. Worker에서 `worker_connected`가 나오면 새 일반 Chat에 `@CrossCheck Sites MCP PoC`를 첨부하고 아래 문장을 보내요. `<등록 ID>`는 등록 CLI가 반환한 `test_question_id`로 바꿔요.
+
+```text
+질문 원문은 “합이 17이고 곱이 60인 두 양의 정수를 구하고, 순서를 무시하면 해가 하나뿐인 이유를 설명해 줘.”야.
+먼저 독립적으로 풀어 최초 답변을 작성해 줘. 그다음 crosscheck MCP 도구를 직접 한 번 호출해 줘.
+test_question_id=<등록 ID>, question=위 따옴표 안의 원문 그대로, context="", initial_answer=네 최초 답변,
+provider=gpt, model=gpt-6.1-sol, reasoning_effort=medium, web_search=false로 지정해 줘.
+같은 턴에서 B의 근거를 검증하고 최종 답변, 도구의 Job ID, 실행 ID와 결과 상태를 보여 줘.
+도구가 실패하면 상태를 알려 줘. Shell이나 별도 HTTP 요청은 사용하지 마.
+```
+
+등록 원문을 바꾸면 `test_question_mismatch`이고, 만료된 ID에는 추론이 실행되지 않아요. 성공 판정에는 일반 Chat의 도구 반환과 Sites·Mac의 Job ID 대조가 필요해요.
+
+### 검증 기록
+
+2026-12-13에 소유자 1인 전용 Site에 배포했어요. 운영의 등록 API는 Site 서비스 토큰과 Worker 토큰으로 요청했을 때 `401`, 별도 등록 토큰을 사용했을 때 `201`을 반환했어요. 운영 D1에서 등록 질문의 암호화된 레코드 한 건을 확인했고, Mac Worker의 큐 조회는 `204`를 반환했어요.
+
+| 확인 항목 | 결과 |
+| --- | --- |
+| 등록 없이 호출, 원문 변조, 맥락 삽입, 만료 | Job을 만들기 전에 거절하는 자동화 테스트 통과 |
+| 동일 등록 ID 동시 호출 | Job 1개만 생성되고 재전송은 그 Job ID 반환. 큐에는 등록 원문만 전달 |
+| 결과 식별자와 Unicode | 가짜 결과 식별자 거절. Unicode 인코딩 오류는 작업 실패로 처리하고 폴링 계속 |
+| 회귀 검사 | Sites 15개, Mac Worker 9개, 기존 GPT·교차 검증 20개, Claude 12개 통과 |
+| 일반 Chat 동일 턴 | 운영에 실제 Job이 들어오기 전까지 미검증 |
+
+검증 기록에는 등록 토큰과 활성 등록 ID를 포함하지 않아요.

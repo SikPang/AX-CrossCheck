@@ -1,4 +1,4 @@
-import { independentInput, seal, unseal, validResult } from "./crosscheck-contract.js";
+import { independentInput, seal, unseal, validResult, validTestQuestion } from "./crosscheck-contract.js";
 
 const DELAYS = new Set([0, 10, 30, 60, 120]);
 const PICKUP_MS = 12_000;
@@ -9,6 +9,7 @@ const MAX_PENDING = 4;
 const CROSSCHECK_EXECUTION_MS = 90_000;
 const CROSSCHECK_RETURN_MS = 15_000;
 const VERIFIED_REQUEST_PREFIX = "verified-v1:";
+const TEST_QUESTION_TTL_MS = 15 * 60_000;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const TOKEN = /^[0-9a-f]{64}$/;
 const UNPAIRED_SURROGATE = /[\uD800-\uDFFF]/u;
@@ -47,6 +48,8 @@ async function expire(db, now) {
       RETURNING id, status`, now, now),
     query(db, "UPDATE crosscheck_jobs SET payload = NULL WHERE status = 'completed' AND deadline_at <= ? AND payload IS NOT NULL", now),
     query(db, "DELETE FROM crosscheck_jobs WHERE deadline_at <= ?", now - RETENTION_MS),
+    query(db, "UPDATE crosscheck_test_questions SET question_payload = NULL WHERE expires_at <= ? AND question_payload IS NOT NULL", now),
+    query(db, "DELETE FROM crosscheck_test_questions WHERE expires_at <= ?", now - RETENTION_MS),
   ]);
   for (const job of expired.results) audit("crosscheck_job_expired", job.id, now, { status: job.status });
 }
@@ -88,7 +91,7 @@ async function waitForResult(db, job, message, signal, secret) {
         result = await unseal(job.payload, secret, job.id, "result");
       }
       audit("crosscheck_job_mcp_result", job.id, now, { execution_id: job.execution_id });
-      return { ...completed(job), ...result };
+      return { ...result, ...completed(job) };
     }
     if (job.status === "worker_unavailable" || job.status === "worker_timeout") return fail(job.status, job);
     const newCutoff = job.status === "queued" ? job.claim_by : job.deadline_at;
@@ -103,7 +106,41 @@ async function waitForResult(db, job, message, signal, secret) {
   return fail("request_closed", job);
 }
 
-export async function startJob(request, env, args, kind, verifiedQuestion) {
+async function findTestQuestion(db, id) {
+  return query(db, "SELECT * FROM crosscheck_test_questions WHERE id = ?", id).first();
+}
+
+function testQuestionStatus(registration, now) {
+  if (!registration) return fail("test_question_not_found");
+  if (registration.job_id) return { status: "test_question_already_used", job_id: registration.job_id };
+  if (registration.expires_at <= now) return fail("test_question_expired");
+  return null;
+}
+
+export async function startRegisteredCrosscheck(request, env, args) {
+  if (!request.headers.get("oai-authenticated-user-id")) return fail("chat_user_required");
+  const { test_question_id: testQuestionId, ...input } = args ?? {};
+  if (!testQuestionId) return fail("original_question_unverified");
+  if (typeof testQuestionId !== "string" || !UUID.test(testQuestionId) ||
+      input.context !== "" || input.web_search !== false) return fail("invalid_arguments");
+  if (!env?.DB || !TOKEN.test(env.CROSSCHECK_WORKER_TOKEN ?? "")) return fail("queue_unavailable");
+  try {
+    const registration = await findTestQuestion(env.DB, testQuestionId);
+    const status = testQuestionStatus(registration, Date.now());
+    if (status) {
+      if (status.status === "test_question_expired") await expire(env.DB, Date.now());
+      return status;
+    }
+    const question = await unseal(registration.question_payload, env.CROSSCHECK_WORKER_TOKEN,
+      testQuestionId, "registered-question");
+    if (input.question !== question) return fail("test_question_mismatch");
+    return await startJob(request, env, input, "crosscheck", question, testQuestionId);
+  } catch {
+    return fail("queue_unavailable");
+  }
+}
+
+export async function startJob(request, env, args, kind, verifiedQuestion, testQuestionId) {
   if (!request.headers.get("oai-authenticated-user-id")) return fail("chat_user_required");
   // Only host-verified text can populate this parameter. Tool arguments,
   // caller-supplied headers, and request metadata do not establish provenance.
@@ -124,15 +161,32 @@ export async function startJob(request, env, args, kind, verifiedQuestion) {
     const payload = independent ? VERIFIED_REQUEST_PREFIX +
       await seal(independent, env.CROSSCHECK_WORKER_TOKEN, id, "verified-request") : null;
     await expire(env.DB, now);
-    const job = await query(env.DB, `INSERT INTO crosscheck_jobs
+    const insert = `INSERT INTO crosscheck_jobs
       (id, status, kind, payload, message, delay_seconds, queued_at, claim_by, deadline_at)
       SELECT ?, 'queued', ?, ?, ?, ?, ?, ?, ?
-      WHERE (SELECT COUNT(*) FROM crosscheck_jobs WHERE status IN ('queued', 'claimed')) < ?
-      RETURNING *`,
-    id, kind, payload, message, delay, now, now + PICKUP_MS, now + PICKUP_MS + budget, MAX_PENDING).first();
+      WHERE (SELECT COUNT(*) FROM crosscheck_jobs WHERE status IN ('queued', 'claimed')) < ?`;
+    const values = [id, kind, payload, message, delay, now, now + PICKUP_MS, now + PICKUP_MS + budget, MAX_PENDING];
+    let job;
+    if (testQuestionId) {
+      const [inserted] = await env.DB.batch([
+        query(env.DB, insert + ` AND EXISTS (SELECT 1 FROM crosscheck_test_questions
+          WHERE id = ? AND job_id IS NULL AND expires_at > ?) RETURNING *`, ...values, testQuestionId, Date.now()),
+        query(env.DB, `UPDATE crosscheck_test_questions SET job_id = ?, question_payload = NULL
+          WHERE id = ? AND job_id IS NULL AND EXISTS (SELECT 1 FROM crosscheck_jobs WHERE id = ?)`,
+        id, testQuestionId, id),
+      ]);
+      job = inserted.results[0];
+      if (!job) {
+        const current = await findTestQuestion(env.DB, testQuestionId);
+        return testQuestionStatus(current, Date.now()) ?? fail("queue_full");
+      }
+    } else {
+      job = await query(env.DB, insert + " RETURNING *", ...values).first();
+    }
     if (!job) return fail("queue_full");
     audit("crosscheck_job_queued", id, now, independent ?
-      { kind, initial_answer_supplied: true, web_search: independent.web_search } : { delay_seconds: delay });
+      { kind, initial_answer_supplied: true, web_search: independent.web_search,
+        ...(testQuestionId ? { test_question_id: testQuestionId } : {}) } : { delay_seconds: delay });
     return await waitForResult(env.DB, job, message, request.signal, env.CROSSCHECK_WORKER_TOKEN);
   } catch {
     try { await discard(env.DB, id); } catch { /* The next request runs expiry cleanup. */ }
@@ -141,14 +195,41 @@ export async function startJob(request, env, args, kind, verifiedQuestion) {
   }
 }
 
-async function authorized(request, secret) {
-  const presented = request.headers.get("x-crosscheck-worker-token") ?? "";
+async function authorized(request, secret, header = "x-crosscheck-worker-token") {
+  const presented = request.headers.get(header) ?? "";
   if (!TOKEN.test(presented) || !TOKEN.test(secret ?? "")) return false;
   const encoder = new TextEncoder();
   const key = await crypto.subtle.importKey("raw", encoder.encode(secret),
     { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]);
   const tag = await crypto.subtle.sign("HMAC", key, encoder.encode(secret));
   return crypto.subtle.verify("HMAC", key, tag, encoder.encode(presented));
+}
+
+export async function registerTestQuestion(request, env) {
+  if (request.method !== "POST") return json({ status: "method_not_allowed" }, 405);
+  if (!await authorized(request, env?.CROSSCHECK_REGISTRATION_TOKEN, "x-crosscheck-registration-token")) {
+    return json({ status: "unauthorized" }, 401);
+  }
+  if (!env?.DB || !TOKEN.test(env.CROSSCHECK_WORKER_TOKEN ?? "")) return json({ status: "queue_unavailable" }, 503);
+  if (request.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !== "application/json") {
+    return json({ status: "invalid_arguments" }, 415);
+  }
+  try {
+    const { body, error } = await readLimitedJSON(request, 64 * 1024);
+    if (error || !body || Object.keys(body).length !== 1 || !validTestQuestion(body.question)) {
+      return json({ status: "invalid_arguments" }, error ?? 400);
+    }
+    const now = Date.now();
+    const id = crypto.randomUUID();
+    const expiry = now + TEST_QUESTION_TTL_MS;
+    const payload = await seal(body.question, env.CROSSCHECK_WORKER_TOKEN, id, "registered-question");
+    await expire(env.DB, now);
+    await query(env.DB, "INSERT INTO crosscheck_test_questions (id, question_payload, expires_at) VALUES (?, ?, ?)",
+      id, payload, expiry).run();
+    return json({ status: "registered", test_question_id: id, expires_at: utc(expiry) }, 201);
+  } catch {
+    return json({ status: "queue_unavailable" }, 503);
+  }
 }
 
 async function claim(db, now, secret, gptEnabled) {
