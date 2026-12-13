@@ -122,7 +122,7 @@ export async function startRegisteredCrosscheck(request, env, args) {
   const { test_question_id: testQuestionId, ...input } = args ?? {};
   if (!testQuestionId) return fail("original_question_unverified");
   if (typeof testQuestionId !== "string" || !UUID.test(testQuestionId) ||
-      input.context !== "" || input.web_search !== false) return fail("invalid_arguments");
+      input.context !== "" || typeof input.web_search !== "boolean") return fail("invalid_arguments");
   if (!env?.DB || !TOKEN.test(env.CROSSCHECK_WORKER_TOKEN ?? "")) return fail("queue_unavailable");
   try {
     const registration = await findTestQuestion(env.DB, testQuestionId);
@@ -131,9 +131,13 @@ export async function startRegisteredCrosscheck(request, env, args) {
       if (status.status === "test_question_expired") await expire(env.DB, Date.now());
       return status;
     }
-    const question = await unseal(registration.question_payload, env.CROSSCHECK_WORKER_TOKEN,
+    const registered = await unseal(registration.question_payload, env.CROSSCHECK_WORKER_TOKEN,
       testQuestionId, "registered-question");
+    // PoC 4.3 registrations stored just the question and authorized no web search.
+    const { question, web_search: webSearch } = typeof registered === "string" ?
+      { question: registered, web_search: false } : registered;
     if (input.question !== question) return fail("test_question_mismatch");
+    if (input.web_search !== webSearch) return fail("test_question_options_mismatch");
     return await startJob(request, env, input, "crosscheck", question, testQuestionId);
   } catch {
     return fail("queue_unavailable");
@@ -216,13 +220,15 @@ export async function registerTestQuestion(request, env) {
   }
   try {
     const { body, error } = await readLimitedJSON(request, 64 * 1024);
-    if (error || !body || Object.keys(body).length !== 1 || !validTestQuestion(body.question)) {
+    if (error || !body || Object.keys(body).some((key) => key !== "question" && key !== "web_search") ||
+        !validTestQuestion(body.question) || ("web_search" in body && typeof body.web_search !== "boolean")) {
       return json({ status: "invalid_arguments" }, error ?? 400);
     }
     const now = Date.now();
     const id = crypto.randomUUID();
     const expiry = now + TEST_QUESTION_TTL_MS;
-    const payload = await seal(body.question, env.CROSSCHECK_WORKER_TOKEN, id, "registered-question");
+    const payload = await seal({ question: body.question, web_search: body.web_search ?? false },
+      env.CROSSCHECK_WORKER_TOKEN, id, "registered-question");
     await expire(env.DB, now);
     await query(env.DB, "INSERT INTO crosscheck_test_questions (id, question_payload, expires_at) VALUES (?, ?, ?)",
       id, payload, expiry).run();

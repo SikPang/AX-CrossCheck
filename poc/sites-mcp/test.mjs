@@ -77,8 +77,10 @@ function fixture(t, { entrypoint = worker, submitJob = startJob, migrate } = {})
     }, identity ? { "oai-authenticated-user-id": identity } : {}),
     crosscheck: (args) => request("/mcp", { jsonrpc: "2.0", id: 7, method: "tools/call",
       params: { name: "crosscheck", arguments: args, _meta: { original_question: args.question } },
-    }, { "oai-authenticated-user-id": "site-owner", "x-original-question": args.question }),
-    register: (question, secret = registrationToken) => request("/owner/test-questions", { question }, {
+    }, { "oai-authenticated-user-id": "site-owner", "x-original-question": "untrusted header" }),
+    register: (question, secret = registrationToken, webSearch) => request("/owner/test-questions", {
+      question, ...(webSearch === undefined ? {} : { web_search: webSearch }),
+    }, {
       "oai-authenticated-user-id": "site-owner", "x-crosscheck-worker-token": token,
       "x-crosscheck-registration-token": secret,
     }),
@@ -142,10 +144,10 @@ test("registered original is enforced and concurrent retries share a single job"
     ...args, question: args.question + " It is 42.",
   })).json()).result;
   assert.equal(changed.structuredContent.status, "test_question_mismatch");
-  for (const change of [{ context: "original" }, { web_search: true }]) {
-    const rejected = (await (await f.crosscheck({ ...args, ...change })).json()).result;
-    assert.equal(rejected.structuredContent.status, "invalid_arguments");
-  }
+  const rejectedContext = (await (await f.crosscheck({ ...args, context: "original" })).json()).result;
+  assert.equal(rejectedContext.structuredContent.status, "invalid_arguments");
+  const rejectedWeb = (await (await f.crosscheck({ ...args, web_search: true })).json()).result;
+  assert.equal(rejectedWeb.structuredContent.status, "test_question_options_mismatch");
   assert.equal(f.row(), undefined);
 
   const replies = [f.crosscheck(args), f.crosscheck(args)];
@@ -171,6 +173,51 @@ test("registered original is enforced and concurrent retries share a single job"
   assert.equal(retry.job_id, job.job_id);
   assert.equal(f.sql.prepare("SELECT COUNT(*) AS total FROM crosscheck_jobs").get().total, 1);
   assert.equal((await f.claim(undefined, true)).status, 204);
+});
+
+test("Korean multiline input and owner-enabled search reach the worker unchanged and only once", async (t) => {
+  const f = fixture(t);
+  const question = "공식 문서를 확인해 줘.\n\n  asyncio.run()의 제약은 무엇인가요? ";
+  const { test_question_id } = await (await f.register(question, undefined, true)).json();
+  const args = { ...crosscheckArgs, test_question_id, question, web_search: true };
+  const changed = (await (await f.crosscheck({ ...args, question: question.trim() })).json()).result;
+  assert.equal(changed.structuredContent.status, "test_question_mismatch");
+  const changedOptions = (await (await f.crosscheck({ ...args, web_search: false })).json()).result;
+  assert.equal(changedOptions.structuredContent.status, "test_question_options_mismatch");
+  assert.equal(f.row(), undefined);
+  const reply = f.crosscheck(args);
+  await f.queued;
+  const job = await (await f.claim(undefined, true)).json();
+  assert.deepEqual(job.input, {
+    question, context: "", provider: "gpt", model: "gpt-6.1-sol", reasoning_effort: "medium", web_search: true,
+  });
+  const result = { status: "b_complete", answer: "가상 검증 결과",
+    sources: [{ url: "https://docs.python.org/3/library/asyncio-runner.html" }], metadata: { web_calls: 1 } };
+  assert.equal((await f.complete({ ...receipt(job), kind: "crosscheck", worker_elapsed_ms: 100, result })).status, 200);
+  const response = (await (await reply).json()).result.structuredContent;
+  assert.deepEqual(response.sources, result.sources);
+  const replay = (await (await f.crosscheck(args)).json()).result.structuredContent;
+  assert.deepEqual(replay, { status: "test_question_already_used", job_id: job.job_id });
+  assert.equal((await f.claim(undefined, true)).status, 204);
+});
+
+test("PoC 4.3 registrations remain usable with web search disabled", async (t) => {
+  const f = fixture(t);
+  const id = crypto.randomUUID();
+  const payload = await seal(crosscheckArgs.question, "a".repeat(64), id, "registered-question");
+  f.sql.prepare("INSERT INTO crosscheck_test_questions (id, question_payload, expires_at) VALUES (?, ?, ?)")
+    .run(id, payload, Date.now() + 10_000);
+  const args = { ...crosscheckArgs, test_question_id: id };
+  const denied = (await (await f.crosscheck({ ...args, web_search: true })).json()).result;
+  assert.equal(denied.structuredContent.status, "test_question_options_mismatch");
+  const reply = f.crosscheck(args);
+  await f.queued;
+  const job = await (await f.claim(undefined, true)).json();
+  assert.equal(job.input.web_search, false);
+  assert.equal((await f.complete({ ...receipt(job), kind: "crosscheck", worker_elapsed_ms: 100,
+    result: { status: "b_complete", answer: "fake answer", sources: [], metadata: {} },
+  })).status, 200);
+  assert.equal((await (await reply).json()).result.structuredContent.status, "b_complete");
 });
 
 test("pre-upgrade GPT requests cannot be claimed", async (t) => {

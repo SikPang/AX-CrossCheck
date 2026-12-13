@@ -19,7 +19,7 @@ export const crosscheckTool = {
       provider: { type: "string", enum: ["gpt"] },
       model: { type: "string", enum: ["gpt-6.1-sol"] },
       reasoning_effort: { type: "string", enum: EFFORTS },
-      web_search: { type: "boolean", const: false },
+      web_search: { type: "boolean" },
     },
     required: ["test_question_id", "question", "context", "initial_answer", "provider", "model", "reasoning_effort", "web_search"],
     additionalProperties: false,

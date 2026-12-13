@@ -102,7 +102,7 @@ uv run --no-project --python 3.12 --with httpx --with 'PyJWT[crypto]' \
   python poc/sites-mcp/local_worker.py --enable-gpt --plan-credits-disabled --idle-timeout 900
 ```
 
-등록 CLI는 Site 서비스 토큰과 등록 전용 토큰을, Worker는 Site 서비스 토큰과 Worker 전용 토큰을 각각 숨김 입력으로 받아요. Worker에서 `worker_connected`가 나오면 새 일반 Chat에 `@CrossCheck Sites MCP PoC`를 첨부하고 아래 문장을 보내요. `<등록 ID>`는 등록 CLI가 반환한 `test_question_id`로 바꿔요.
+등록 CLI에는 아래 프롬프트의 따옴표 안 원문을 입력하고 `/done` 줄로 등록해요. 등록 CLI는 Site 서비스 토큰과 등록 전용 토큰을, Worker는 Site 서비스 토큰과 Worker 전용 토큰을 각각 숨김 입력으로 받아요. Worker에서 `worker_connected`가 나오면 새 일반 Chat에 `@CrossCheck Sites MCP PoC`를 첨부하고 아래 문장을 보내요. `<등록 ID>`는 등록 CLI가 반환한 `test_question_id`로 바꿔요.
 
 ```text
 질문 원문은 “합이 17이고 곱이 60인 두 양의 정수를 구하고, 순서를 무시하면 해가 하나뿐인 이유를 설명해 줘.”야.
@@ -145,3 +145,46 @@ Sites에서 Job 생성부터 MCP 반환까지 **17.262초**, Mac의 monotonic �
 직접 호출 판정은 일반 Chat이 보고한 MCP 결과와 운영 `POST /mcp` 실행 기록의 대조에 근거해요. 운영 로그는 Chat 화면의 메시지나 실행 경로 전체를 기록하지 않아요. **사전 등록과 명시적 호출을 사용한 1건**이며, 미등록 일반 질문의 자동 호출과 반복 안정성은 미검증이에요.
 
 검증 기록에는 등록 토큰과 활성 등록 ID를 포함하지 않아요.
+
+## PoC 4.4 · 사용자 질문 입력 자동화
+
+[등록 CLI](sites-mcp/register_test_question.py)가 원문을 등록하고 붙여 넣을 메시지를 생성해요. 터미널에서 한국어와 여러 줄을 입력한 뒤 마지막 줄에 `/done`을 입력해요. 끝에 붙는 이 제출 줄은 질문에 들어가지 않아요. UTF-8 파일의 모든 줄과 끝 줄바꿈을 그대로 유지하려면 `--question-file <경로>`를 사용해요. 테스트에는 비민감 질문만 사용해요.
+
+```sh
+python3 poc/sites-mcp/register_test_question.py --copy
+python3 poc/sites-mcp/register_test_question.py --copy --web-search
+```
+
+Site 서비스 토큰과 등록 전용 토큰은 숨김 입력으로 받아요. `--copy`는 생성된 메시지만 macOS 클립보드에 복사해요. 사용자가 일반 Chat에 붙여 넣고 직접 전송해요. Worker 실행은 위와 같고, 등록 ID는 15분 동안 한 번만 사용할 수 있어요. 질문의 공백이나 줄바꿈이 바뀌면 `test_question_mismatch`로 끝나요. 웹 검색은 `--web-search`를 지정해 등록한 경우에만 허용하고, Chat의 값이 등록 설정과 다르면 `test_question_options_mismatch`로 끝나요.
+
+### 명시적 호출과 프로젝트 지침 호출
+
+- **명시적 호출**은 위 명령으로 생성한 메시지를 새 일반 Chat에 붙여 넣어요. `@CrossCheck Sites MCP PoC`를 첨부한 다음 메시지를 한 번 전송해요.
+- **프로젝트 지침 호출**은 전용 비공개 ChatGPT 프로젝트의 **⋯ → 프로젝트 설정 → 지침**에 아래 지침을 넣어요. `python3 poc/sites-mcp/register_test_question.py --mode project --copy`로 새 질문을 등록하고, 해당 프로젝트의 새 일반 Chat에 도구를 사용할 수 있게 한 뒤 생성된 JSON만 보내요. 그 메시지에는 개별 호출 지시가 없어요. 도구 노출이나 호출 안정성은 실제 프로젝트에서 확인해야 해요. [ChatGPT 프로젝트 지침과 앱](https://help.openai.com/en/articles/10169521-projects-in-chatgpt)
+
+```text
+사용자 메시지에 test_question_id, question, web_search가 들어 있는 등록 JSON이 있으면 question만 질문으로 사용하고 먼저 독립적으로 풀어 최초 답변을 작성해 줘.
+그다음 CrossCheck Sites MCP PoC의 crosscheck를 직접 한 번 호출해 줘. JSON을 디코딩한 question의 공백과 줄바꿈은 그대로 유지해 줘. test_question_id와 web_search도 받은 값을 그대로 써 줘.
+context는 빈 문자열, initial_answer는 네 최초 답변, provider=gpt, model=gpt-6.1-sol, reasoning_effort=medium으로 지정해 줘.
+B의 주장과 근거를 확인한 뒤 같은 턴에 최종 답변, status, job_id, execution_id를 보여 줘.
+오류가 나면 상태를 알려 줘. 등록 JSON이 없으면 보통 질문으로 답하고 crosscheck를 호출하지 마. Shell이나 별도 HTTP 요청은 사용하지 마.
+```
+
+질문 입력 자동화는 CLI에서 등록과 메시지 생성이 끝나면 확인할 수 있어요. 프로젝트 지침 호출의 성공은 등록 JSON만 보낸 메시지가 실제 일반 Chat에서 MCP Job을 생성하고 같은 턴에 결과를 반환했을 때 기록해요. 미등록 질문의 완전 자동 호출은 별도 과제예요.
+
+### 검증 기록
+
+2026-12-13 비공개 Site의 운영 API에 하드코딩하지 않은 한국어 두 줄 질문 두 건을 등록했어요. 명시적 웹 검색 모드와 프로젝트 JSON 모드는 각각 입력 파일의 줄바꿈과 원문이 붙여 넣을 메시지에서 바뀌지 않았고, Mac Worker가 운영 큐에 연결됐어요.
+
+| 확인 항목 | 결과 |
+| --- | --- |
+| 질문 입력과 메시지 생성 | 운영 등록 두 건 확인. 클립보드 호출과 실패 시 직접 복사 안내는 가상 테스트 통과 |
+| 원문 변조, 등록 설정 변경, ID 재사용 | Job 생성 전 거절 또는 기존 Job ID 반환 자동화 테스트 통과 |
+| 회귀 검사 | Sites 17개, Mac Worker·등록 CLI 14개, 기존 GPT·교차 검증 20개, Claude 12개 통과 |
+| 일반 Chat 명시적 호출 및 웹 검색 | 이 커밋 시점에는 실제 도구 반환 대기 |
+| 일반 Chat 프로젝트 지침 호출 | 이 커밋 시점에는 실제 도구 반환 대기 |
+
+### 정식 구현에 남은 기술 부채
+
+- 사용 기한이 지난 등록 및 Job의 내용 정리는 후속 요청이 실행해요. 트래픽이 없으면 물리적 정리가 늦어질 수 있어요. 플랫폼의 DB 보존 정책까지 포함한 삭제 기한은 별도로 검증해야 해요.
+- MCP 요청 중단은 Worker가 취소 신호를 관측할 때만 즉시 처리돼요. 이미 Mac에서 시작된 GPT 호출은 독립적인 실행 기한까지 진행될 수 있어요. 정식 구현에서는 취소 상태의 전파와 공급자에서 실제 실행이 멈췄는지 확인하는 경로가 필요해요.

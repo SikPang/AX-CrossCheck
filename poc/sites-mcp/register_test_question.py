@@ -1,24 +1,82 @@
-"""Register the non-sensitive PoC 4.3 question as the Site owner."""
+"""Register a non-sensitive question and prepare a message for normal ChatGPT Chat."""
 
 import argparse
 import getpass
 import json
 import re
+import subprocess
 import sys
+from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener
 
-from local_worker import HTTP_TIMEOUT, SITE, BlockRedirects
+from local_worker import HTTP_TIMEOUT, SITE, BlockRedirects, valid_uuid
 
-QUESTION = "합이 17이고 곱이 60인 두 양의 정수를 구하고, 순서를 무시하면 해가 하나뿐인 이유를 설명해 줘."
+
+def read_question(path):
+    if path is not None:
+        return path.read_bytes().decode("utf-8")
+    print("비민감 테스트 질문을 입력하세요. 마지막 줄에 /done을 입력하면 등록해요.", file=sys.stderr)
+    lines = []
+    for line in sys.stdin:
+        text = line.removesuffix("\n")
+        if text == "/done":
+            break
+        lines.append(text)
+    return "\n".join(lines)
+
+
+def chat_message(question, test_question_id, web_search, mode):
+    payload = json.dumps({
+        "test_question_id": test_question_id, "question": question, "web_search": web_search,
+    }, ensure_ascii=False, indent=2)
+    # JSON keeps whitespace and line breaks unambiguous. Use a longer Markdown
+    # fence if the question itself contains a run of backticks.
+    backticks = max((len(part) for part in re.findall(r"`+", payload)), default=0)
+    fence = "`" * max(3, backticks + 1)
+    block = f"{fence}json\n{payload}\n{fence}"
+    if mode == "project":
+        return block
+    return (
+        "아래 JSON의 question을 질문 원문으로 사용해 줘. JSON 문자열을 디코딩한 줄바꿈과 공백을 그대로 유지해 줘.\n"
+        "먼저 스스로 풀어 최초 답변을 작성한 뒤 CrossCheck Sites MCP PoC의 crosscheck 도구를 직접 한 번 호출해 줘.\n"
+        "test_question_id, question, web_search는 아래 값 그대로 쓰고 context는 빈 문자열, "
+        "initial_answer는 네 최초 답변으로 지정해 줘. provider=gpt, model=gpt-6.1-sol, "
+        "reasoning_effort=medium으로 실행해 줘.\n"
+        "같은 턴에 B의 답과 근거를 검증해 최종 답변, status, job_id, execution_id를 보여 줘. "
+        "실패하면 상태를 알려 줘. Shell이나 별도 HTTP 요청은 사용하지 마.\n\n" + block
+    )
+
+
+def copy_to_clipboard(message):
+    if sys.platform != "darwin":
+        return False
+    try:
+        subprocess.run(["/usr/bin/pbcopy"], input=message.encode("utf-8"), check=True,
+                       timeout=5, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, UnicodeError, subprocess.SubprocessError):
+        return False
+    return True
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--question-file", type=Path, help="Read the exact UTF-8 question from this file")
+    parser.add_argument("--mode", choices=("explicit", "project"), default="explicit",
+                        help="Generate explicit tool instructions or just the project JSON payload")
+    parser.add_argument("--web-search", action="store_true", help="Authorize web search for this registration")
+    parser.add_argument("--copy", action="store_true", help="Also copy the message to the macOS clipboard")
     parser.add_argument("--credentials-json", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if not sys.stdin.isatty():
         print("registration_error: terminal_required", file=sys.stderr)
+        return 1
+    try:
+        question = read_question(args.question_file)
+        if not question.strip() or len(question.encode("utf-8")) > 8192:
+            raise ValueError
+    except (OSError, UnicodeError, ValueError):
+        print("registration_error: invalid_question", file=sys.stderr)
         return 1
     try:
         if args.credentials_json:
@@ -37,7 +95,7 @@ def main():
         return 1
     request = Request(
         SITE + "/owner/test-questions",
-        data=json.dumps({"question": QUESTION}, ensure_ascii=False).encode("utf-8"),
+        data=json.dumps({"question": question, "web_search": args.web_search}, ensure_ascii=False).encode("utf-8"),
         headers={
             "OAI-Sites-Authorization": f"Bearer {site_token}",
             "X-CrossCheck-Registration-Token": registration_token,
@@ -48,9 +106,10 @@ def main():
     try:
         with build_opener(ProxyHandler({}), BlockRedirects()).open(request, timeout=HTTP_TIMEOUT) as response:
             result = json.loads(response.read(4096))
-            if response.status != 201 or result.get("status") != "registered":
+            if (response.status != 201 or result.get("status") != "registered"
+                    or not valid_uuid(result.get("test_question_id"))):
                 raise ValueError
-            print(json.dumps({key: result[key] for key in ("test_question_id", "expires_at")}))
+            registration = {key: result[key] for key in ("test_question_id", "expires_at")}
     except HTTPError as exc:
         print(f"registration_error: http_{exc.code}", file=sys.stderr)
         exc.close()
@@ -58,6 +117,11 @@ def main():
     except (URLError, OSError, ValueError, AttributeError, KeyError, UnicodeError):
         print("registration_error: request_failed", file=sys.stderr)
         return 1
+    message = chat_message(question, registration["test_question_id"], args.web_search, args.mode)
+    print(json.dumps(registration), file=sys.stderr)
+    if args.copy and not copy_to_clipboard(message):
+        print("clipboard_error: 아래 메시지를 직접 복사하세요.", file=sys.stderr)
+    print(message)
     return 0
 
 
