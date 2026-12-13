@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { EventEmitter, once } from "node:events";
+import { cpSync, mkdtempDisposableSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
+import { pathToFileURL } from "node:url";
 import worker from "./worker/index.js";
 
 const version = "2026-07-28";
@@ -19,14 +24,16 @@ test("both discovery paths advertise the diagnostic tools and local worker echo"
   assert.deepEqual(list.tools.map(({ name }) => name), ["ping", "echo", "local_worker_echo", "crosscheck"]);
 });
 
-function fixture(t) {
+function fixture(t, { entrypoint = worker, migrate } = {}) {
   const sql = new DatabaseSync(":memory:");
   t.after(() => sql.close());
   sql.exec(readFileSync(new URL("drizzle/0000_local_worker_jobs.sql", import.meta.url), "utf8"));
-  sql.exec(readFileSync(new URL("drizzle/0001_crosscheck_jobs.sql", import.meta.url), "utf8"));
-  const { promise: queued, resolve: signalQueued } = Promise.withResolvers();
+  if (migrate) migrate(sql);
+  else sql.exec(readFileSync(new URL("drizzle/0001_crosscheck_jobs.sql", import.meta.url), "utf8"));
+  const events = new EventEmitter();
+  const queued = once(events, "queued");
   const logger = t.mock.method(console, "info", (raw) => {
-    if (JSON.parse(raw).event === "crosscheck_job_queued") signalQueued();
+    if (JSON.parse(raw).event === "crosscheck_job_queued") events.emit("queued");
   });
   const token = "a".repeat(64);
   const env = {
@@ -42,12 +49,12 @@ function fixture(t) {
       })),
     },
   };
-  const request = (path, body, headers, signal) => worker.fetch(new Request("https://mcp.example" + path, {
+  const request = (path, body, headers, signal) => entrypoint.fetch(new Request("https://mcp.example" + path, {
     method: "POST", headers: { "content-type": "application/json", ...headers },
     body: JSON.stringify(body), signal,
   }), env);
   return {
-    sql, logger, queued,
+    sql, logger, queued, nextQueued: () => once(events, "queued"),
     enqueue: (delay_seconds, message, identity = "site-owner") => request("/mcp", {
       jsonrpc: "2.0", id: 7, method: "tools/call",
       params: { name: "local_worker_echo", arguments: { message, delay_seconds } },
@@ -72,6 +79,69 @@ const crosscheckArgs = {
   question: "original question", context: "", initial_answer: "private draft marker",
   provider: "gpt", model: "gpt-6.1-sol", reasoning_effort: "medium", web_search: false,
 };
+
+test("a repeated draft in the question or excerpt is rejected before enqueue", async (t) => {
+  const f = fixture(t);
+  for (const [initial_answer, duplicatedDraft] of [
+    ["KEEP ANSWER 42", "keep\tanswer\n42"],
+    ["전각 ＧＰＴ", "전각   gpt"],
+    ["42", "42"],
+  ]) {
+    const question = "original question\n" + duplicatedDraft;
+    for (const context of ["", duplicatedDraft]) {
+      const result = (await (await f.crosscheck({
+        ...crosscheckArgs, initial_answer, question, context,
+      })).json()).result;
+      assert.equal(result.isError, true);
+      assert.equal(result.structuredContent.status, "invalid_arguments");
+    }
+  }
+  assert.equal(f.row(), undefined);
+  assert.equal(f.logger.mock.callCount(), 0);
+});
+
+test("dist contains the upgrade for an existing Site and its Worker can enqueue both tools", async (t) => {
+  const checkout = mkdtempDisposableSync(join(tmpdir(), "crosscheck-sites-build-"));
+  t.after(() => checkout.remove());
+  for (const path of ["build.mjs", ".openai", "drizzle", "worker"]) {
+    cpSync(new URL(path, import.meta.url), join(checkout.path, path), { recursive: true });
+  }
+  const build = join(checkout.path, "build.mjs");
+  execFileSync(process.execPath, [build]);
+  const { default: entrypoint } = await import(pathToFileURL(join(checkout.path, "dist/server/index.js")).href);
+  const migrations = new URL("dist/.openai/drizzle/", pathToFileURL(build));
+  const journal = JSON.parse(readFileSync(new URL("meta/_journal.json", migrations), "utf8"));
+  assert.equal(journal.entries[0].tag, "0000_local_worker_jobs");
+  assert.equal(journal.entries[1].tag, "0001_crosscheck_jobs");
+  const initial = "INSERT INTO crosscheck_jobs (id, status, delay_seconds, queued_at, claim_by, deadline_at) VALUES (?, 'completed', 0, ?, ?, ?)";
+  const oldId = crypto.randomUUID();
+  const f = fixture(t, {
+    entrypoint,
+    migrate(db) {
+      const now = Date.now();
+      db.prepare(initial).run(oldId, now, now, now);
+      for (const { tag } of journal.entries.slice(1)) {
+        db.exec(readFileSync(new URL(tag + ".sql", migrations), "utf8"));
+      }
+    },
+  });
+  assert.equal(f.sql.prepare("SELECT kind FROM crosscheck_jobs WHERE id = ?").get(oldId).kind, "echo");
+  const echoReply = f.enqueue(0, "echo after upgrade");
+  await f.queued;
+  const echoJob = await (await f.claim()).json();
+  assert.equal((await f.complete(receipt(echoJob))).status, 200);
+  assert.equal((await (await echoReply).json()).result.structuredContent.value, "echo after upgrade");
+  const crossQueued = f.nextQueued();
+  const crossReply = f.crosscheck(crosscheckArgs);
+  await crossQueued;
+  const crossJob = await (await f.claim(undefined, true)).json();
+  assert.equal(crossJob?.kind, "crosscheck");
+  const result = { status: "b_complete", answer: "fake answer", sources: [], metadata: {} };
+  assert.equal((await f.complete({
+    ...receipt(crossJob), kind: "crosscheck", worker_elapsed_ms: 25, result,
+  })).status, 200);
+  assert.equal((await (await crossReply).json()).result.structuredContent.answer, result.answer);
+});
 
 test("GPT job stores only encrypted payloads, omits the draft, and consumes the result", async (t) => {
   const f = fixture(t);

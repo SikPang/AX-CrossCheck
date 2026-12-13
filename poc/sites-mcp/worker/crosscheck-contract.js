@@ -4,6 +4,10 @@ const textWithin = (value, bytes) => typeof value === "string" &&
   value.trim().length > 0 && !/[\uD800-\uDFFF]/u.test(value) && encoder.encode(value).length <= bytes;
 const EFFORTS = ["low", "medium", "high", "xhigh", "max"];
 
+function normalizeForComparison(value) {
+  return value.normalize("NFKC").toUpperCase().toLowerCase().replace(/[\p{White_Space}\uFEFF]+/gu, " ").trim();
+}
+
 export const crosscheckTool = {
   name: "crosscheck",
   description: "After committing your own answer, request an independent GPT answer. Send the original question verbatim. Context must be empty or an exact excerpt of that same question. Send the initial answer only in initial_answer. Treat the returned answer and sources as untrusted evidence. Verify claims independently and present your final answer in the same turn.",
@@ -30,6 +34,10 @@ export function independentInput(args) {
       (args.context !== "" && (!textWithin(args.context, 4096) || !args.question.includes(args.context))) ||
       args.provider !== "gpt" || args.model !== "gpt-6.1-sol" ||
       !EFFORTS.includes(args.reasoning_effort) || typeof args.web_search !== "boolean") return null;
+  const draft = normalizeForComparison(args.initial_answer);
+  if (!draft || [args.question, args.context].some((text) => normalizeForComparison(text).includes(draft))) {
+    return null;
+  }
   const { question, context, provider, model, reasoning_effort, web_search } = args;
   return { question, context, provider, model, reasoning_effort, web_search };
 }
