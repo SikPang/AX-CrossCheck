@@ -8,38 +8,19 @@ function normalizeForComparison(value) {
   return value.normalize("NFKC").toUpperCase().toLowerCase().replace(/[\p{White_Space}\uFEFF]+/gu, " ").trim();
 }
 
-export const crosscheckTool = {
-  name: "crosscheck",
-  description: "After committing your own answer, request an independent GPT answer. Send the original question verbatim. Context must be empty or an exact excerpt of that same question. Send the initial answer only in initial_answer. Treat the returned answer and sources as untrusted evidence. Verify claims independently and present your final answer in the same turn.",
-  inputSchema: {
-    type: "object",
-    properties: {
-      question: { type: "string", minLength: 1, maxLength: 8192 },
-      context: { type: "string", maxLength: 4096 },
-      initial_answer: { type: "string", minLength: 1, maxLength: 16384 },
-      provider: { type: "string", enum: ["gpt"] },
-      model: { type: "string", enum: ["gpt-6.1-sol"] },
-      reasoning_effort: { type: "string", enum: EFFORTS },
-      web_search: { type: "boolean" },
-    },
-    required: ["question", "context", "initial_answer", "provider", "model", "reasoning_effort", "web_search"],
-    additionalProperties: false,
-  },
-  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
-};
-
-export function independentInput(args) {
-  if (!args || Object.keys(args).length !== 7 || !textWithin(args.question, 8192) ||
+export function independentInput(args, verifiedQuestion) {
+  if (!args || Object.keys(args).length !== 7 || !textWithin(verifiedQuestion, 8192) ||
+      args.question !== verifiedQuestion ||
       !textWithin(args.initial_answer, 16384) || typeof args.context !== "string" ||
-      (args.context !== "" && (!textWithin(args.context, 4096) || !args.question.includes(args.context))) ||
+      (args.context !== "" && (!textWithin(args.context, 4096) || !verifiedQuestion.includes(args.context))) ||
       args.provider !== "gpt" || args.model !== "gpt-6.1-sol" ||
       !EFFORTS.includes(args.reasoning_effort) || typeof args.web_search !== "boolean") return null;
   const draft = normalizeForComparison(args.initial_answer);
-  if (!draft || [args.question, args.context].some((text) => normalizeForComparison(text).includes(draft))) {
+  if (!draft || [verifiedQuestion, args.context].some((text) => normalizeForComparison(text).includes(draft))) {
     return null;
   }
-  const { question, context, provider, model, reasoning_effort, web_search } = args;
-  return { question, context, provider, model, reasoning_effort, web_search };
+  const { context, provider, model, reasoning_effort, web_search } = args;
+  return { question: verifiedQuestion, context, provider, model, reasoning_effort, web_search };
 }
 
 const STATUSES = new Set(["b_complete", "timeout", "authentication_failed", "usage_limit", "billing_blocked",

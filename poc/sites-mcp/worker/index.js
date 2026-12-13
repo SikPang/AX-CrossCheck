@@ -1,9 +1,8 @@
 import { readLimitedJSON, startJob, workerEndpoint } from "./jobs.js";
-import { crosscheckTool } from "./crosscheck-contract.js";
 
 const MODERN = "2026-07-28";
 const LEGACY = "2025-11-25";
-const SERVER = { name: "crosscheck-sites-mcp-poc", version: "0.3.0" };
+const SERVER = { name: "crosscheck-sites-mcp-poc", version: "0.3.1" };
 const TOOLS = [
   {
     name: "ping",
@@ -36,7 +35,6 @@ const TOOLS = [
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   },
-  crosscheckTool,
 ];
 
 function response(id, result) {
@@ -130,6 +128,8 @@ export default {
       case "tools/call":
         if (params.name === "local_worker_echo" || params.name === "crosscheck") {
           const kind = params.name === "crosscheck" ? "crosscheck" : "echo";
+          // Sites verifies caller identity, but its MCP request does not supply an
+          // authoritative copy of the original user message.
           const result = await startJob(request, env, params.arguments, kind);
           return response(id, {
             ...(modern ? { resultType: "complete" } : {}),

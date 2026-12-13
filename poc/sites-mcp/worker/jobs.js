@@ -8,6 +8,7 @@ const WAIT_POLL_MS = 4000;
 const MAX_PENDING = 4;
 const CROSSCHECK_EXECUTION_MS = 90_000;
 const CROSSCHECK_RETURN_MS = 15_000;
+const VERIFIED_REQUEST_PREFIX = "verified-v1:";
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const TOKEN = /^[0-9a-f]{64}$/;
 const UNPAIRED_SURROGATE = /[\uD800-\uDFFF]/u;
@@ -102,9 +103,14 @@ async function waitForResult(db, job, message, signal, secret) {
   return fail("request_closed", job);
 }
 
-export async function startJob(request, env, args, kind) {
+export async function startJob(request, env, args, kind, verifiedQuestion) {
   if (!request.headers.get("oai-authenticated-user-id")) return fail("chat_user_required");
-  const independent = kind === "crosscheck" ? independentInput(args) : null;
+  // Only host-verified text can populate this parameter. Tool arguments,
+  // caller-supplied headers, and request metadata do not establish provenance.
+  if (kind === "crosscheck" && typeof verifiedQuestion !== "string") {
+    return fail("original_question_unverified");
+  }
+  const independent = kind === "crosscheck" ? independentInput(args, verifiedQuestion) : null;
   if (kind === "crosscheck" ? !independent : !validArguments(args)) return fail("invalid_arguments");
   if (!env?.DB || !TOKEN.test(env.CROSSCHECK_WORKER_TOKEN ?? "")) return fail("queue_unavailable");
 
@@ -115,7 +121,8 @@ export async function startJob(request, env, args, kind) {
   const budget = independent ? CROSSCHECK_EXECUTION_MS + CROSSCHECK_RETURN_MS : delay * 1000 + FINISH_GRACE_MS;
   // The A draft never reaches D1, Worker logs, or the Local Worker.
   try {
-    const payload = independent ? await seal(independent, env.CROSSCHECK_WORKER_TOKEN, id, "request") : null;
+    const payload = independent ? VERIFIED_REQUEST_PREFIX +
+      await seal(independent, env.CROSSCHECK_WORKER_TOKEN, id, "verified-request") : null;
     await expire(env.DB, now);
     const job = await query(env.DB, `INSERT INTO crosscheck_jobs
       (id, status, kind, payload, message, delay_seconds, queued_at, claim_by, deadline_at)
@@ -150,13 +157,14 @@ async function claim(db, now, secret, gptEnabled) {
   // makes the job time out without starting a second execution.
   const job = await query(db, `UPDATE crosscheck_jobs SET status = 'claimed', claimed_at = ?
     WHERE id = (SELECT id FROM crosscheck_jobs WHERE status = 'queued' AND claim_by > ?
-      AND (kind = 'echo' OR ? = 1)
+      AND (kind = 'echo' OR (? = 1 AND substr(payload, 1, ?) = ?))
       ORDER BY queued_at, id LIMIT 1)
-    RETURNING id, kind, message, delay_seconds, deadline_at, payload`, now, now, Number(gptEnabled)).first();
+    RETURNING id, kind, message, delay_seconds, deadline_at, payload`, now, now,
+  Number(gptEnabled), VERIFIED_REQUEST_PREFIX.length, VERIFIED_REQUEST_PREFIX).first();
   if (!job) return new Response(null, { status: 204, headers: { "cache-control": "no-store" } });
   audit("crosscheck_job_claimed", job.id, now);
   const data = job.kind === "echo" ? { message: job.message, delay_seconds: job.delay_seconds } : {
-    input: await unseal(job.payload, secret, job.id, "request"),
+    input: await unseal(job.payload.slice(VERIFIED_REQUEST_PREFIX.length), secret, job.id, "verified-request"),
   };
   if (job.kind === "crosscheck") {
     const cleared = await query(db, "UPDATE crosscheck_jobs SET payload = NULL WHERE id = ? AND status = 'claimed' AND deadline_at > ? RETURNING id", job.id, Date.now()).first();

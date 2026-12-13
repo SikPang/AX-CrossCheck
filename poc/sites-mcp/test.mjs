@@ -8,6 +8,8 @@ import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 import worker from "./worker/index.js";
+import { seal } from "./worker/crosscheck-contract.js";
+import { startJob } from "./worker/jobs.js";
 
 const version = "2026-07-28";
 const post = (method, params = {}, headers = {}) => worker.fetch(new Request("https://mcp.example/mcp", {
@@ -21,10 +23,10 @@ test("both discovery paths advertise the diagnostic tools and local worker echo"
   assert.equal((await (await post("initialize")).json()).result.protocolVersion, "2025-11-25");
   const list = (await (await post("tools/list", {}, { "mcp-protocol-version": version })).json()).result;
   assert.equal(list.resultType, "complete");
-  assert.deepEqual(list.tools.map(({ name }) => name), ["ping", "echo", "local_worker_echo", "crosscheck"]);
+  assert.deepEqual(list.tools.map(({ name }) => name), ["ping", "echo", "local_worker_echo"]);
 });
 
-function fixture(t, { entrypoint = worker, migrate } = {}) {
+function fixture(t, { entrypoint = worker, submitJob = startJob, migrate } = {}) {
   const sql = new DatabaseSync(":memory:");
   t.after(() => sql.close());
   sql.exec(readFileSync(new URL("drizzle/0000_local_worker_jobs.sql", import.meta.url), "utf8"));
@@ -59,9 +61,12 @@ function fixture(t, { entrypoint = worker, migrate } = {}) {
       jsonrpc: "2.0", id: 7, method: "tools/call",
       params: { name: "local_worker_echo", arguments: { message, delay_seconds } },
     }, identity ? { "oai-authenticated-user-id": identity } : {}),
-    crosscheck: (args, signal) => request("/mcp", { jsonrpc: "2.0", id: 7, method: "tools/call",
-      params: { name: "crosscheck", arguments: args },
-    }, { "oai-authenticated-user-id": "site-owner" }, signal),
+    crosscheck: (args) => request("/mcp", { jsonrpc: "2.0", id: 7, method: "tools/call",
+      params: { name: "crosscheck", arguments: args, _meta: { original_question: args.question } },
+    }, { "oai-authenticated-user-id": "site-owner", "x-original-question": args.question }),
+    submitVerified: (args, originalQuestion, signal) => submitJob(new Request("https://mcp.example/mcp", {
+      headers: { "oai-authenticated-user-id": "site-owner" }, signal,
+    }), env, args, "crosscheck", originalQuestion),
     claim: (secret = token, gpt = false) => request("/worker/claim", {},
       { "x-crosscheck-worker-token": secret, "x-crosscheck-gpt-enabled": gpt ? "1" : "0" }),
     complete: (args) => request("/worker/complete", args, { "x-crosscheck-worker-token": token }),
@@ -80,6 +85,33 @@ const crosscheckArgs = {
   provider: "gpt", model: "gpt-6.1-sol", reasoning_effort: "medium", web_search: false,
 };
 
+test("MCP identity, arguments, and metadata cannot attest the original question", async (t) => {
+  const f = fixture(t);
+  const rewritten = { ...crosscheckArgs, question: "original question. It is 42.",
+    context: "It is 42.", initial_answer: "It is 42. Here is my full reasoning." };
+  for (const args of [crosscheckArgs, rewritten]) {
+    const result = (await (await f.crosscheck(args)).json()).result;
+    assert.equal(result.isError, true);
+    assert.equal(result.structuredContent.status, "original_question_unverified");
+  }
+  assert.equal((await f.submitVerified(rewritten, crosscheckArgs.question)).status, "invalid_arguments");
+  assert.equal(f.row(), undefined);
+  assert.equal(f.logger.mock.callCount(), 0);
+});
+
+test("pre-upgrade GPT requests cannot be claimed", async (t) => {
+  const f = fixture(t);
+  const id = crypto.randomUUID();
+  const { initial_answer: _draft, ...legacyInput } = crosscheckArgs;
+  const payload = await seal(legacyInput, "a".repeat(64), id, "request");
+  const now = Date.now();
+  f.sql.prepare(`INSERT INTO crosscheck_jobs
+    (id, status, kind, payload, delay_seconds, queued_at, claim_by, deadline_at)
+    VALUES (?, 'queued', 'crosscheck', ?, 0, ?, ?, ?)`).run(id, payload, now, now + 12000, now + 117000);
+  assert.equal((await f.claim(undefined, true)).status, 204);
+  assert.equal(f.row().status, "queued");
+});
+
 test("a repeated draft in the question or excerpt is rejected before enqueue", async (t) => {
   const f = fixture(t);
   for (const [initial_answer, duplicatedDraft] of [
@@ -89,18 +121,17 @@ test("a repeated draft in the question or excerpt is rejected before enqueue", a
   ]) {
     const question = "original question\n" + duplicatedDraft;
     for (const context of ["", duplicatedDraft]) {
-      const result = (await (await f.crosscheck({
+      const result = await f.submitVerified({
         ...crosscheckArgs, initial_answer, question, context,
-      })).json()).result;
-      assert.equal(result.isError, true);
-      assert.equal(result.structuredContent.status, "invalid_arguments");
+      }, question);
+      assert.equal(result.status, "invalid_arguments");
     }
   }
   assert.equal(f.row(), undefined);
   assert.equal(f.logger.mock.callCount(), 0);
 });
 
-test("dist contains the upgrade for an existing Site and its Worker can enqueue both tools", async (t) => {
+test("dist upgrades an existing Site and supports echo and the trusted GPT input path", async (t) => {
   const checkout = mkdtempDisposableSync(join(tmpdir(), "crosscheck-sites-build-"));
   t.after(() => checkout.remove());
   for (const path of ["build.mjs", ".openai", "drizzle", "worker"]) {
@@ -109,6 +140,7 @@ test("dist contains the upgrade for an existing Site and its Worker can enqueue 
   const build = join(checkout.path, "build.mjs");
   execFileSync(process.execPath, [build]);
   const { default: entrypoint } = await import(pathToFileURL(join(checkout.path, "dist/server/index.js")).href);
+  const { startJob: submitJob } = await import(pathToFileURL(join(checkout.path, "dist/server/jobs.js")).href);
   const migrations = new URL("dist/.openai/drizzle/", pathToFileURL(build));
   const journal = JSON.parse(readFileSync(new URL("meta/_journal.json", migrations), "utf8"));
   assert.equal(journal.entries[0].tag, "0000_local_worker_jobs");
@@ -116,7 +148,7 @@ test("dist contains the upgrade for an existing Site and its Worker can enqueue 
   const initial = "INSERT INTO crosscheck_jobs (id, status, delay_seconds, queued_at, claim_by, deadline_at) VALUES (?, 'completed', 0, ?, ?, ?)";
   const oldId = crypto.randomUUID();
   const f = fixture(t, {
-    entrypoint,
+    entrypoint, submitJob,
     migrate(db) {
       const now = Date.now();
       db.prepare(initial).run(oldId, now, now, now);
@@ -132,7 +164,7 @@ test("dist contains the upgrade for an existing Site and its Worker can enqueue 
   assert.equal((await f.complete(receipt(echoJob))).status, 200);
   assert.equal((await (await echoReply).json()).result.structuredContent.value, "echo after upgrade");
   const crossQueued = f.nextQueued();
-  const crossReply = f.crosscheck(crosscheckArgs);
+  const crossReply = f.submitVerified(crosscheckArgs, crosscheckArgs.question);
   await crossQueued;
   const crossJob = await (await f.claim(undefined, true)).json();
   assert.equal(crossJob?.kind, "crosscheck");
@@ -140,14 +172,14 @@ test("dist contains the upgrade for an existing Site and its Worker can enqueue 
   assert.equal((await f.complete({
     ...receipt(crossJob), kind: "crosscheck", worker_elapsed_ms: 25, result,
   })).status, 200);
-  assert.equal((await (await crossReply).json()).result.structuredContent.answer, result.answer);
+  assert.equal((await crossReply).answer, result.answer);
 });
 
 test("GPT job stores only encrypted payloads, omits the draft, and consumes the result", async (t) => {
   const f = fixture(t);
-  const bad = await f.crosscheck({ ...crosscheckArgs, context: crosscheckArgs.initial_answer });
-  assert.equal((await bad.json()).result.isError, true);
-  const reply = f.crosscheck(crosscheckArgs);
+  const bad = await f.submitVerified({ ...crosscheckArgs, context: crosscheckArgs.initial_answer }, crosscheckArgs.question);
+  assert.equal(bad.status, "invalid_arguments");
+  const reply = f.submitVerified(crosscheckArgs, crosscheckArgs.question);
   await f.queued;
   assert.equal((await f.claim()).status, 204);
   assert.ok(f.row().payload);
@@ -166,7 +198,7 @@ test("GPT job stores only encrypted payloads, omits the draft, and consumes the 
   assert.ok(f.row().payload);
   assert.ok(!f.row().payload.includes(result.answer));
   assert.equal((await (await f.complete(body)).json()).status, "already_completed");
-  const returned = (await (await reply).json()).result.structuredContent;
+  const returned = await reply;
   assert.equal(returned.answer, result.answer);
   assert.equal(returned.worker_elapsed_ms, 45);
   assert.equal(f.row().payload, null);
@@ -175,16 +207,14 @@ test("GPT job stores only encrypted payloads, omits the draft, and consumes the 
 
 test("GPT failures return an MCP error and clear the result payload", async (t) => {
   const f = fixture(t);
-  const reply = f.crosscheck(crosscheckArgs);
+  const reply = f.submitVerified(crosscheckArgs, crosscheckArgs.question);
   await f.queued;
   const claim = await f.claim(undefined, true);
   const job = await claim.json();
   assert.equal((await f.complete({
     ...receipt(job), kind: "crosscheck", worker_elapsed_ms: 90_000, result: { status: "timeout" },
   })).status, 200);
-  const result = (await (await reply).json()).result;
-  assert.equal(result.isError, true);
-  assert.equal(result.structuredContent.status, "timeout");
+  assert.equal((await reply).status, "timeout");
   assert.equal(f.row().payload, null);
 });
 
@@ -193,15 +223,14 @@ test("cancel and pickup expiry both erase the encrypted GPT question", async (t)
     const f = fixture(t);
     const controller = new AbortController();
     t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
-    const reply = f.crosscheck(crosscheckArgs, controller.signal);
+    const reply = f.submitVerified(crosscheckArgs, crosscheckArgs.question, controller.signal);
     await f.queued;
     assert.ok(f.row().payload);
     if (cancelled) controller.abort();
     t.mock.timers.tick(13_000);
     await flush();
     t.mock.timers.tick(1);
-    const result = (await (await reply).json()).result;
-    assert.equal(result.structuredContent.status, cancelled ? "request_closed" : "worker_unavailable");
+    assert.equal((await reply).status, cancelled ? "request_closed" : "worker_unavailable");
     assert.equal(f.row().payload, null);
     t.mock.timers.reset();
   }
