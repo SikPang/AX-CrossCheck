@@ -225,4 +225,7 @@ uv run --no-project --python 3.12 --with httpx --with 'PyJWT[crypto]' --with cla
 - 비공개 Site에 배포하고 웹 검색을 끈 Claude 질문 한 건을 등록했어요. Claude 전용 Mac Worker는 공식 인증 확인을 거쳐 운영 큐에 연결됐어요.
 - **첫 번째 일반 Chat 실행 성공**. 명시적으로 호출한 `claude-sonnet-5-5`가 같은 턴에 `b_complete`를 반환했어요. 요청 추론 강도는 `medium`, SDK 보고값은 `null`, 웹 도구 호출은 0회였어요. 사용자 기록에서 A가 먼저 18을 계산하고 B의 답을 받은 뒤 역산으로 검증해 같은 결론을 유지했어요.
 - 운영 Sites·D1·Mac Worker가 Job `31c03f8a…`와 실행 `b31252b4…`에서 일치했어요. Sites의 Job 생성은 `2026-12-13T13:24:47.038Z`, MCP 결과 반환은 `13:24:51.662Z`로 **4.624초**였어요. Mac Worker의 monotonic 실행 시간은 **2.454초**였고, D1의 등록 원문과 작업 데이터가 정리됐어요.
-- 첫 번째 실행 검증 후 웹 검색을 켠 프로젝트 질문 한 건을 등록했고, 한 건을 처리하는 Claude Worker를 운영 큐에 연결했어요. 프로젝트 Chat의 실제 결과는 대기 중이에요.
+- **두 번째 일반 Chat 실행 성공**. 사용자가 프로젝트 지침을 설정한 Chat에 등록 JSON을 보냈고, 같은 턴에 `claude-sonnet-5-5`의 `b_complete`와 A의 최종 답변을 받았어요. 요청 추론 강도는 `medium`, SDK 보고값은 `null`이었어요. Chat 도구 결과는 웹 도구 1회, 출처 10개, Provider 15.355초, 출력 토큰 1,806개를 보고했어요.
+- 운영 Sites·D1·Mac Worker가 Job `fd0e96d0…`와 실행 `a985aea9…`에서 일치했어요. Sites의 Job 생성은 `2026-12-13T13:29:07.211Z`, MCP 결과 반환은 `13:29:27.903Z`로 **20.692초**였어요. Mac Worker의 monotonic 실행 시간은 **15.765초**였고, D1의 등록 원문과 작업 데이터가 정리됐어요. Mac Worker는 결과 제출 후 정상 종료했어요.
+- B는 검색 요약을 사용했고 공식 페이지 원문을 직접 열지 않았다고 보고했어요. 제공된 Chat 기록에는 개별 출처 목록이 남아 있지 않아 10개를 대조하지 않았어요. 최종 답변이 채택한 Python 3.13 공식 문서에는 `asyncio.timeout()`이 변환한 `TimeoutError`를 컨텍스트 외부에서 잡는다고 명시돼 있어요. [Python 3.13 asyncio.timeout()](https://docs.python.org/3.13/library/asyncio-task.html#asyncio.timeout)
+- 두 건에서 확인한 범위는 사전 등록된 질문의 명시적 호출과 프로젝트 지침 호출 각 1회예요. 반복 안정성, 미등록 질문의 자동 호출, SDK가 보고하지 않은 실제 추론 강도는 미확인이에요.
