@@ -16,20 +16,25 @@ test("both discovery paths advertise the diagnostic tools and local worker echo"
   assert.equal((await (await post("initialize")).json()).result.protocolVersion, "2025-11-25");
   const list = (await (await post("tools/list", {}, { "mcp-protocol-version": version })).json()).result;
   assert.equal(list.resultType, "complete");
-  assert.deepEqual(list.tools.map(({ name }) => name), ["ping", "echo", "local_worker_echo"]);
+  assert.deepEqual(list.tools.map(({ name }) => name), ["ping", "echo", "local_worker_echo", "crosscheck"]);
 });
 
 function fixture(t) {
   const sql = new DatabaseSync(":memory:");
   t.after(() => sql.close());
   sql.exec(readFileSync(new URL("drizzle/0000_local_worker_jobs.sql", import.meta.url), "utf8"));
-  const logger = t.mock.method(console, "info", () => {});
+  sql.exec(readFileSync(new URL("drizzle/0001_crosscheck_jobs.sql", import.meta.url), "utf8"));
+  const { promise: queued, resolve: signalQueued } = Promise.withResolvers();
+  const logger = t.mock.method(console, "info", (raw) => {
+    if (JSON.parse(raw).event === "crosscheck_job_queued") signalQueued();
+  });
   const token = "a".repeat(64);
   const env = {
     CROSSCHECK_WORKER_TOKEN: token,
     DB: {
       prepare: (statement) => ({ bind: (...args) => ({
         first: async () => sql.prepare(statement).get(...args),
+        run: async () => sql.prepare(statement).run(...args),
         sql: statement, args,
       }) }),
       batch: async (statements) => statements.map(({ sql: statement, args }) => ({
@@ -37,17 +42,21 @@ function fixture(t) {
       })),
     },
   };
-  const request = (path, body, headers) => worker.fetch(new Request("https://mcp.example" + path, {
+  const request = (path, body, headers, signal) => worker.fetch(new Request("https://mcp.example" + path, {
     method: "POST", headers: { "content-type": "application/json", ...headers },
-    body: JSON.stringify(body),
+    body: JSON.stringify(body), signal,
   }), env);
   return {
-    sql, logger,
+    sql, logger, queued,
     enqueue: (delay_seconds, message, identity = "site-owner") => request("/mcp", {
       jsonrpc: "2.0", id: 7, method: "tools/call",
       params: { name: "local_worker_echo", arguments: { message, delay_seconds } },
     }, identity ? { "oai-authenticated-user-id": identity } : {}),
-    claim: (secret = token) => request("/worker/claim", {}, { "x-crosscheck-worker-token": secret }),
+    crosscheck: (args, signal) => request("/mcp", { jsonrpc: "2.0", id: 7, method: "tools/call",
+      params: { name: "crosscheck", arguments: args },
+    }, { "oai-authenticated-user-id": "site-owner" }, signal),
+    claim: (secret = token, gpt = false) => request("/worker/claim", {},
+      { "x-crosscheck-worker-token": secret, "x-crosscheck-gpt-enabled": gpt ? "1" : "0" }),
     complete: (args) => request("/worker/complete", args, { "x-crosscheck-worker-token": token }),
     row: () => sql.prepare("SELECT * FROM crosscheck_jobs").get(),
   };
@@ -57,6 +66,75 @@ const flush = () => new Promise((resolve) => setImmediate(resolve));
 const receipt = (job, value = job.message) => ({
   job_id: job.job_id, execution_id: crypto.randomUUID(), value,
   worker_started_at: new Date().toISOString(), worker_finished_at: new Date().toISOString(),
+});
+
+const crosscheckArgs = {
+  question: "original question", context: "", initial_answer: "private draft marker",
+  provider: "gpt", model: "gpt-6.1-sol", reasoning_effort: "medium", web_search: false,
+};
+
+test("GPT job stores only encrypted payloads, omits the draft, and consumes the result", async (t) => {
+  const f = fixture(t);
+  const bad = await f.crosscheck({ ...crosscheckArgs, context: crosscheckArgs.initial_answer });
+  assert.equal((await bad.json()).result.isError, true);
+  const reply = f.crosscheck(crosscheckArgs);
+  await f.queued;
+  assert.equal((await f.claim()).status, 204);
+  assert.ok(f.row().payload);
+  assert.equal(f.row().message, null);
+  assert.ok(!JSON.stringify(f.row()).includes(crosscheckArgs.initial_answer));
+  assert.ok(!JSON.stringify(f.row()).includes(crosscheckArgs.question));
+  const claims = await Promise.all([f.claim(undefined, true), f.claim(undefined, true)]);
+  assert.deepEqual(claims.map(({ status }) => status).sort(), [200, 204]);
+  const job = await claims.find(({ status }) => status === 200).json();
+  const { initial_answer: draft, ...expected } = crosscheckArgs;
+  assert.deepEqual(job.input, expected);
+  assert.equal(f.row().payload, null);
+  const result = { status: "b_complete", answer: "한".repeat(5000), sources: [], metadata: {} };
+  const body = { ...receipt(job), kind: "crosscheck", worker_elapsed_ms: 45, result };
+  assert.equal((await f.complete(body)).status, 200);
+  assert.ok(f.row().payload);
+  assert.ok(!f.row().payload.includes(result.answer));
+  assert.equal((await (await f.complete(body)).json()).status, "already_completed");
+  const returned = (await (await reply).json()).result.structuredContent;
+  assert.equal(returned.answer, result.answer);
+  assert.equal(returned.worker_elapsed_ms, 45);
+  assert.equal(f.row().payload, null);
+  assert.ok(!JSON.stringify(f.logger.mock.calls.map(({ arguments: args }) => args)).includes(draft));
+});
+
+test("GPT failures return an MCP error and clear the result payload", async (t) => {
+  const f = fixture(t);
+  const reply = f.crosscheck(crosscheckArgs);
+  await f.queued;
+  const claim = await f.claim(undefined, true);
+  const job = await claim.json();
+  assert.equal((await f.complete({
+    ...receipt(job), kind: "crosscheck", worker_elapsed_ms: 90_000, result: { status: "timeout" },
+  })).status, 200);
+  const result = (await (await reply).json()).result;
+  assert.equal(result.isError, true);
+  assert.equal(result.structuredContent.status, "timeout");
+  assert.equal(f.row().payload, null);
+});
+
+test("cancel and pickup expiry both erase the encrypted GPT question", async (t) => {
+  for (const cancelled of [true, false]) {
+    const f = fixture(t);
+    const controller = new AbortController();
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
+    const reply = f.crosscheck(crosscheckArgs, controller.signal);
+    await f.queued;
+    assert.ok(f.row().payload);
+    if (cancelled) controller.abort();
+    t.mock.timers.tick(13_000);
+    await flush();
+    t.mock.timers.tick(1);
+    const result = (await (await reply).json()).result;
+    assert.equal(result.structuredContent.status, cancelled ? "request_closed" : "worker_unavailable");
+    assert.equal(f.row().payload, null);
+    t.mock.timers.reset();
+  }
 });
 
 test("queue authenticates, claims once, and correlates all receipts without retaining the message", async (t) => {

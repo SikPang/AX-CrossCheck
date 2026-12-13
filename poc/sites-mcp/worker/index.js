@@ -1,8 +1,9 @@
-import { localWorkerEcho, workerEndpoint } from "./jobs.js";
+import { readLimitedJSON, startJob, workerEndpoint } from "./jobs.js";
+import { crosscheckTool } from "./crosscheck-contract.js";
 
 const MODERN = "2026-07-28";
 const LEGACY = "2025-11-25";
-const SERVER = { name: "crosscheck-sites-mcp-poc", version: "0.2.0" };
+const SERVER = { name: "crosscheck-sites-mcp-poc", version: "0.3.0" };
 const TOOLS = [
   {
     name: "ping",
@@ -35,6 +36,7 @@ const TOOLS = [
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   },
+  crosscheckTool,
 ];
 
 function response(id, result) {
@@ -95,12 +97,9 @@ export default {
       return error(null, -32600, "Content-Type must be application/json.", 415);
     }
 
-    let body;
-    try {
-      body = await request.json();
-    } catch {
-      return error(null, -32700, "Invalid JSON.", 400);
-    }
+    const { body, error: bodyError } = await readLimitedJSON(request, 256 * 1024);
+    if (bodyError === 413) return error(null, -32600, "Request too large.", 413);
+    if (bodyError) return error(null, -32700, "Invalid JSON.", 400);
     if (!isObject(body) || body.jsonrpc !== "2.0" || typeof body.method !== "string") {
       return error(null, -32600, "Invalid JSON-RPC request.", 400);
     }
@@ -129,11 +128,12 @@ export default {
       case "tools/list":
         return response(id, modern ? { resultType: "complete", tools: TOOLS } : { tools: TOOLS });
       case "tools/call":
-        if (params.name === "local_worker_echo") {
-          const result = await localWorkerEcho(request, env, params.arguments);
+        if (params.name === "local_worker_echo" || params.name === "crosscheck") {
+          const kind = params.name === "crosscheck" ? "crosscheck" : "echo";
+          const result = await startJob(request, env, params.arguments, kind);
           return response(id, {
             ...(modern ? { resultType: "complete" } : {}),
-            ...(result.status === "completed" ? {} : { isError: true }),
+            ...(result.status === "completed" || result.status === "b_complete" ? {} : { isError: true }),
             structuredContent: result,
             content: [{ type: "text", text: JSON.stringify(result) }],
           });

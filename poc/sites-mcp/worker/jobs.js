@@ -1,9 +1,13 @@
+import { independentInput, seal, unseal, validResult } from "./crosscheck-contract.js";
+
 const DELAYS = new Set([0, 10, 30, 60, 120]);
 const PICKUP_MS = 12_000;
 const FINISH_GRACE_MS = 10_000;
 const RETENTION_MS = 15 * 60_000;
 const WAIT_POLL_MS = 4000;
 const MAX_PENDING = 4;
+const CROSSCHECK_EXECUTION_MS = 90_000;
+const CROSSCHECK_RETURN_MS = 15_000;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const TOKEN = /^[0-9a-f]{64}$/;
 const UNPAIRED_SURROGATE = /[\uD800-\uDFFF]/u;
@@ -36,36 +40,54 @@ async function expire(db, now) {
   const [expired] = await db.batch([
     query(db, `UPDATE crosscheck_jobs SET
       status = CASE WHEN status = 'queued' THEN 'worker_unavailable' ELSE 'worker_timeout' END,
-      message = NULL
+      message = NULL, payload = NULL
       WHERE (status = 'queued' AND claim_by <= ?)
          OR (status = 'claimed' AND deadline_at <= ?)
       RETURNING id, status`, now, now),
+    query(db, "UPDATE crosscheck_jobs SET payload = NULL WHERE status = 'completed' AND deadline_at <= ? AND payload IS NOT NULL", now),
     query(db, "DELETE FROM crosscheck_jobs WHERE deadline_at <= ?", now - RETENTION_MS),
   ]);
   for (const job of expired.results) audit("crosscheck_job_expired", job.id, now, { status: job.status });
 }
 
-function completed(job, message) {
+function completed(job) {
   return {
-    status: "completed", job_id: job.id, execution_id: job.execution_id, value: message,
-    delay_seconds: job.delay_seconds,
+    job_id: job.id, execution_id: job.execution_id,
     queued_at: utc(job.queued_at), claimed_at: utc(job.claimed_at),
     worker_started_at: job.worker_started_at, worker_finished_at: job.worker_finished_at,
+    worker_elapsed_ms: job.worker_elapsed_ms,
     completed_at: utc(job.completed_at),
   };
 }
 
-async function waitForResult(db, job, message, signal) {
+async function discard(db, id) {
+  await query(db, `UPDATE crosscheck_jobs SET message = NULL, payload = NULL,
+    status = CASE status WHEN 'queued' THEN 'worker_unavailable' WHEN 'claimed' THEN 'worker_timeout' ELSE status END,
+    result_status = 'request_closed' WHERE id = ?`, id).run();
+}
+
+async function waitForResult(db, job, message, signal, secret) {
   let interval = 500;
   while (!signal.aborted) {
     const cutoff = job.status === "queued" ? job.claim_by : job.deadline_at;
     await new Promise((resolve) => setTimeout(resolve, Math.max(0, Math.min(interval, cutoff - Date.now()))));
+    if (signal.aborted) break;
     const now = Date.now();
     job = await query(db, "SELECT * FROM crosscheck_jobs WHERE id = ?", job.id).first();
     if (!job) return fail("job_not_found");
     if (job.status === "completed") {
+      let result;
+      if (job.kind === "echo") {
+        result = { status: "completed", value: message, delay_seconds: job.delay_seconds };
+      } else {
+        if (!job.payload) return fail(job.result_status === "request_closed" ? "request_closed" : "result_expired", job);
+        // Remove the persisted result before returning the response. Only the
+        // initiating MCP invocation has a code path to consume a result.
+        await query(db, "UPDATE crosscheck_jobs SET payload = NULL WHERE id = ?", job.id).run();
+        result = await unseal(job.payload, secret, job.id, "result");
+      }
       audit("crosscheck_job_mcp_result", job.id, now, { execution_id: job.execution_id });
-      return completed(job, message);
+      return { ...completed(job), ...result };
     }
     if (job.status === "worker_unavailable" || job.status === "worker_timeout") return fail(job.status, job);
     const newCutoff = job.status === "queued" ? job.claim_by : job.deadline_at;
@@ -75,30 +97,38 @@ async function waitForResult(db, job, message, signal) {
     }
     interval = WAIT_POLL_MS;
   }
+  await discard(db, job.id);
   audit("crosscheck_job_request_closed", job.id, Date.now());
   return fail("request_closed", job);
 }
 
-export async function localWorkerEcho(request, env, args) {
+export async function startJob(request, env, args, kind) {
   if (!request.headers.get("oai-authenticated-user-id")) return fail("chat_user_required");
-  if (!validArguments(args)) return fail("invalid_arguments");
+  const independent = kind === "crosscheck" ? independentInput(args) : null;
+  if (kind === "crosscheck" ? !independent : !validArguments(args)) return fail("invalid_arguments");
   if (!env?.DB || !TOKEN.test(env.CROSSCHECK_WORKER_TOKEN ?? "")) return fail("queue_unavailable");
 
   const now = Date.now();
   const id = crypto.randomUUID();
+  const delay = kind === "echo" ? args.delay_seconds : 0;
+  const message = kind === "echo" ? args.message : null;
+  const budget = independent ? CROSSCHECK_EXECUTION_MS + CROSSCHECK_RETURN_MS : delay * 1000 + FINISH_GRACE_MS;
+  // The A draft never reaches D1, Worker logs, or the Local Worker.
   try {
+    const payload = independent ? await seal(independent, env.CROSSCHECK_WORKER_TOKEN, id, "request") : null;
     await expire(env.DB, now);
     const job = await query(env.DB, `INSERT INTO crosscheck_jobs
-      (id, status, message, delay_seconds, queued_at, claim_by, deadline_at)
-      SELECT ?, 'queued', ?, ?, ?, ?, ?
+      (id, status, kind, payload, message, delay_seconds, queued_at, claim_by, deadline_at)
+      SELECT ?, 'queued', ?, ?, ?, ?, ?, ?, ?
       WHERE (SELECT COUNT(*) FROM crosscheck_jobs WHERE status IN ('queued', 'claimed')) < ?
       RETURNING *`,
-    id, args.message, args.delay_seconds, now, now + PICKUP_MS,
-    now + PICKUP_MS + args.delay_seconds * 1000 + FINISH_GRACE_MS, MAX_PENDING).first();
+    id, kind, payload, message, delay, now, now + PICKUP_MS, now + PICKUP_MS + budget, MAX_PENDING).first();
     if (!job) return fail("queue_full");
-    audit("crosscheck_job_queued", id, now, { delay_seconds: args.delay_seconds });
-    return await waitForResult(env.DB, job, args.message, request.signal);
+    audit("crosscheck_job_queued", id, now, independent ?
+      { kind, initial_answer_supplied: true, web_search: independent.web_search } : { delay_seconds: delay });
+    return await waitForResult(env.DB, job, message, request.signal, env.CROSSCHECK_WORKER_TOKEN);
   } catch {
+    try { await discard(env.DB, id); } catch { /* The next request runs expiry cleanup. */ }
     audit("crosscheck_job_db_error", id, Date.now());
     return fail("queue_unavailable");
   }
@@ -114,17 +144,25 @@ async function authorized(request, secret) {
   return crypto.subtle.verify("HMAC", key, tag, encoder.encode(presented));
 }
 
-async function claim(db, now) {
+async function claim(db, now, secret, gptEnabled) {
   await expire(db, now);
   // A claimed job is never queued again. Losing the claim response or crashing
   // makes the job time out without starting a second execution.
   const job = await query(db, `UPDATE crosscheck_jobs SET status = 'claimed', claimed_at = ?
     WHERE id = (SELECT id FROM crosscheck_jobs WHERE status = 'queued' AND claim_by > ?
+      AND (kind = 'echo' OR ? = 1)
       ORDER BY queued_at, id LIMIT 1)
-    RETURNING id, message, delay_seconds, deadline_at`, now, now).first();
+    RETURNING id, kind, message, delay_seconds, deadline_at, payload`, now, now, Number(gptEnabled)).first();
   if (!job) return new Response(null, { status: 204, headers: { "cache-control": "no-store" } });
   audit("crosscheck_job_claimed", job.id, now);
-  return json({ job_id: job.id, message: job.message, delay_seconds: job.delay_seconds,
+  const data = job.kind === "echo" ? { message: job.message, delay_seconds: job.delay_seconds } : {
+    input: await unseal(job.payload, secret, job.id, "request"),
+  };
+  if (job.kind === "crosscheck") {
+    const cleared = await query(db, "UPDATE crosscheck_jobs SET payload = NULL WHERE id = ? AND status = 'claimed' AND deadline_at > ? RETURNING id", job.id, Date.now()).first();
+    if (!cleared) return new Response(null, { status: 204 });
+  }
+  return json({ job_id: job.id, kind: job.kind, ...data,
     seconds_remaining: Math.max(0, (job.deadline_at - Date.now()) / 1000) });
 }
 
@@ -133,43 +171,57 @@ function validTime(value) {
     new Date(Date.parse(value)).toISOString() === value;
 }
 
-async function complete(db, request, now) {
-  if (request.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !== "application/json") {
-    return json({ status: "invalid_result" }, 415);
-  }
+export async function readLimitedJSON(request, limit) {
   const reader = request.body?.getReader();
-  if (!reader) return json({ status: "invalid_result" }, 400);
-  const bytes = new Uint8Array(4096);
+  if (!reader) return { error: 400 };
+  const bytes = new Uint8Array(limit);
   let size = 0;
   for (;;) {
     const { done, value } = await reader.read();
     if (done) break;
     if (size + value.length > bytes.length) {
       await reader.cancel();
-      return json({ status: "invalid_result" }, 413);
+      return { error: 413 };
     }
     bytes.set(value, size);
     size += value.length;
   }
-  let body;
-  try { body = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, size))); }
-  catch { return json({ status: "invalid_result" }, 400); }
+  try { return { body: JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, size))) }; }
+  catch { return { error: 400 }; }
+}
+
+async function complete(db, request, secret) {
+  if (request.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !== "application/json") {
+    return json({ status: "invalid_result" }, 415);
+  }
+  const { body, error } = await readLimitedJSON(request, 128 * 1024);
+  if (error) return json({ status: "invalid_result" }, error);
+  const crosscheck = body?.kind === "crosscheck";
+  const elapsed = body?.worker_elapsed_ms ?? null;
   if (!body || typeof body.job_id !== "string" || !UUID.test(body.job_id) ||
       typeof body.execution_id !== "string" || !UUID.test(body.execution_id) ||
-      typeof body.value !== "string" || [...body.value].length > 256 || UNPAIRED_SURROGATE.test(body.value) ||
+      (crosscheck ? !validResult(body.result) :
+        (typeof body.value !== "string" || [...body.value].length > 256 || UNPAIRED_SURROGATE.test(body.value))) ||
+      ((crosscheck || elapsed !== null) && (!Number.isInteger(elapsed) || elapsed < 0 || elapsed > 150000)) ||
       !validTime(body.worker_started_at) || !validTime(body.worker_finished_at) ||
-      body.worker_started_at > body.worker_finished_at) {
+      (elapsed === null && body.worker_started_at > body.worker_finished_at)) {
     return json({ status: "invalid_result" }, 400);
   }
-  now = Math.max(now, Date.now());
+  const payload = crosscheck ? await seal(body.result, secret, body.job_id, "result") : null;
+  const now = Date.now();
   const updated = await query(db, `UPDATE crosscheck_jobs
     SET status = 'completed', completed_at = ?, execution_id = ?, worker_started_at = ?,
-        worker_finished_at = ?, message = NULL
-    WHERE id = ? AND status = 'claimed' AND deadline_at > ? AND message = ?
+        worker_finished_at = ?, worker_elapsed_ms = ?, message = NULL, payload = ?, result_status = ?
+    WHERE id = ? AND status = 'claimed' AND deadline_at > ? AND kind = ?
+      AND (kind = 'crosscheck' OR message = ?)
     RETURNING id`, now, body.execution_id, body.worker_started_at, body.worker_finished_at,
-  body.job_id, now, body.value).first();
+    elapsed, payload, crosscheck ? body.result.status : "completed", body.job_id, now,
+    crosscheck ? "crosscheck" : "echo", crosscheck ? null : body.value).first();
   if (updated) {
-    audit("crosscheck_job_completed", body.job_id, now, { execution_id: body.execution_id });
+    audit("crosscheck_job_completed", body.job_id, now, {
+      execution_id: body.execution_id, worker_elapsed_ms: elapsed,
+      ...(crosscheck ? { result_status: body.result.status } : {}),
+    });
     return json({ status: "completed" });
   }
   const existing = await query(db, "SELECT status, execution_id FROM crosscheck_jobs WHERE id = ?", body.job_id).first();
@@ -186,7 +238,10 @@ export async function workerEndpoint(request, env, path) {
   if (!env?.DB) return json({ status: "queue_unavailable" }, 503);
   try {
     const now = Date.now();
-    return await (path === "/worker/claim" ? claim(env.DB, now) : complete(env.DB, request, now));
+    const secret = env.CROSSCHECK_WORKER_TOKEN;
+    return await (path === "/worker/claim" ?
+      claim(env.DB, now, secret, request.headers.get("x-crosscheck-gpt-enabled") === "1") :
+      complete(env.DB, request, secret));
   } catch {
     return json({ status: "queue_unavailable" }, 503);
   }

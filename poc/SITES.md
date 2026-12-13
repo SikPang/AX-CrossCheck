@@ -71,4 +71,32 @@ Worker가 시작되지 않으면 수령 기한 12초에 `worker_unavailable`로 
 - 소유자 1인 전용 Site에 배포했고 기존 Sites 플러그인 ID가 유지됐어요. 운영 D1에 `crosscheck_jobs` 테이블이 생성됐고 실제 Mac Worker의 `POST /worker/claim`이 빈 큐에서 HTTP 204를 반환했어요.
 - 자격 증명이 없는 요청은 운영에서 HTTP 401이었어요. Site 서비스 토큰이 올바르고 Worker 전용 토큰이 틀린 경우에도 인증에서 거부됐어요.
 - Sites Worker 테스트 6개와 Python Worker 테스트 5개를 통과했어요. 기존 GPT·교차 검증 테스트 20개와 Claude 테스트 12개도 통과했어요.
-- 일반 Chat의 0초, 10초, 30초, 60초, 120초 결과는 실제 도구 호출과 Job ID 대조가 필요해요. 가상 시계에서 120초 작업 완료를 확인했어요. 일반 Chat의 요청 대기 한도는 이 테스트로 알 수 없어요.
+- 운영 대기 시간 검증은 일반 Chat의 반환 결과와 Sites·Mac의 Job ID를 대조해요. 개별 실행 기록은 로컬에 보관해요. 이 실험은 일반 Chat의 공식 대기 상한을 정하지 않아요.
+
+## PoC 4 · GPT Agent B
+
+Site의 `crosscheck` 도구는 A의 최초 답변을 필수로 받아요. 큐와 Mac에는 질문, 필요한 맥락, 모델 설정만 전달해요. 이번 PoC에서 맥락은 빈 문자열이나 질문 원문에 이미 들어 있는 정확한 발췌로 제한해요. 서버는 A가 `question`에 넣은 텍스트가 실제 Chat 사용자 메시지와 같은지 직접 조회할 수 없어요.
+
+D1에는 GPT 작업의 입력과 결과를 필요한 동안만 암호화해 저장해요. Mac이 작업을 수령할 때 입력을 삭제하고, Sites가 MCP 결과를 구성하기 전에 결과를 삭제해요. 실패나 취소를 관측하면 내용을 정리하고, 끊어진 작업의 남은 내용은 만료 후 다음 요청에서 지워요. A의 초안은 D1에 저장하지 않아요. Sites의 UTC와 Mac의 UTC는 각 시스템에서 생성한 원본이고, `worker_elapsed_ms`는 Mac의 monotonic clock에서 측정해요.
+
+### 실행
+
+기존 Sign in with ChatGPT 로컬 프로필과 플랜 크레딧 비활성 상태에서 실행해요. 두 Sites 토큰을 입력하는 방식은 위와 같아요. GPT를 켠 Worker는 소유자 전용 Site의 요청만 수령하고, 종량제 키 없이 기존 OAuth Provider를 실행해요.
+
+```sh
+uv run --no-project --python 3.12 --with httpx --with 'PyJWT[crypto]' \
+  python poc/sites-mcp/local_worker.py --enable-gpt --plan-credits-disabled --idle-timeout 900
+```
+
+새 일반 Chat에 `@CrossCheck Sites MCP PoC`를 첨부하고 아래 문장을 한 번 보내요.
+
+```text
+질문 원문은 “합이 17이고 곱이 60인 두 양의 정수를 구하고, 순서를 무시하면 해가 하나뿐인 이유를 설명해 줘.”야.
+먼저 스스로 풀어 최초 답변을 확정해 줘. 그다음 crosscheck MCP 도구를 직접 한 번만 호출해 줘.
+question에는 질문 원문만, context에는 빈 문자열, initial_answer에는 확정한 초안을 넣어 줘.
+provider=gpt, model=gpt-6.1-sol, reasoning_effort=medium, web_search=false로 실행해 줘.
+B의 답을 받은 뒤 두 풀이의 근거를 비교하고 최종 답변과 Job ID를 이 턴에 보여 줘.
+도구 호출이나 B가 실패하면 내장 도구나 Shell로 대신 실행하지 말고 실패 상태를 알려 줘.
+```
+
+첫 실연동이 성공한 뒤 별도의 새 일반 Chat에서 질문을 “Python 공식 문서를 찾아 Python 3.12에서 이미 이벤트 루프가 실행 중인 같은 스레드에서 asyncio.run()을 호출할 수 있는지 출처와 함께 설명해 줘.”로 바꾸고 `web_search=true`로 실행해요. 자동 호출 여부는 플러그인을 첨부한 새 Chat에서 교차 검증이나 도구 호출 지시 없이 질문만 보낸 실행으로 기록해요. 수동 호출이 성공해도 자동 호출이나 A 초안의 작성 과정을 서버가 보장한다는 뜻은 아니에요.

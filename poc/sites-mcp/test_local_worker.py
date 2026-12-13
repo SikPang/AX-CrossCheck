@@ -1,11 +1,20 @@
+import json
 import unittest
 from io import BytesIO
+from subprocess import TimeoutExpired
 from unittest.mock import Mock, call, patch
 from urllib.error import HTTPError
 from uuid import uuid4
 
 import local_worker
-from local_worker import SiteClient, WorkerError, process, run
+from local_worker import (
+    SiteClient,
+    WorkerError,
+    independent_request,
+    process,
+    run,
+    run_gpt,
+)
 
 
 class LocalWorkerTests(unittest.TestCase):
@@ -65,6 +74,46 @@ class LocalWorkerTests(unittest.TestCase):
         self.assertEqual(site.claim.call_count, 2)
         site.complete.assert_called_once()
         self.assertEqual(sleep.call_args_list, [call(local_worker.POLL_SECONDS), call(0)])
+
+    def spec(self):
+        return {
+            "question": "original question", "context": "", "provider": "gpt",
+            "model": "gpt-6.1-sol", "reasoning_effort": "medium", "web_search": False,
+        }
+
+    @patch.object(local_worker.subprocess, "run")
+    def test_provider_stdin_contains_only_independent_context(self, spawn):
+        spec = self.spec()
+        self.assertIsNone(independent_request({**spec, "context": "A draft marker"}))
+        self.assertIsNone(independent_request({**spec, "initial_answer": "A draft marker"}))
+        spawn.side_effect = TimeoutExpired("provider", 90)
+        result = run_gpt(spec, 90)
+        self.assertEqual(result, {"status": "timeout"})
+        spawn.assert_called_once()
+        params = spawn.call_args.kwargs
+        request = json.loads(params["input"])
+        self.assertEqual(json.loads(request["prompt"]), {"question": spec["question"], "context": ""})
+        self.assertEqual(request["reasoning_effort"], "medium")
+        self.assertFalse(request["web_search"])
+        self.assertNotIn("OPENAI_API_KEY", params["env"])
+        self.assertEqual(params["timeout"], 90)
+
+    @patch.object(local_worker, "audit")
+    @patch.object(local_worker, "run_gpt")
+    @patch.object(local_worker.time, "sleep")
+    def test_gpt_submission_retries_without_repeat_inference(self, _sleep, gpt, _audit):
+        client = Mock(gpt_enabled=True)
+        client.complete.side_effect = [WorkerError("connection_failed", retryable=True), None]
+        gpt.return_value = {"status": "timeout"}
+        process(client, {
+            "job_id": str(uuid4()), "kind": "crosscheck", "seconds_remaining": 100,
+            "input": self.spec(),
+        })
+        gpt.assert_called_once()
+        first, second = [attempt.args[0] for attempt in client.complete.call_args_list]
+        self.assertEqual(first["execution_id"], second["execution_id"])
+        self.assertEqual(first["result"], {"status": "timeout"})
+        self.assertGreaterEqual(first["worker_elapsed_ms"], 0)
 
 
 if __name__ == "__main__":

@@ -10,5 +10,6 @@ await Promise.all(["dist/server/", "dist/.openai/"].map((path) =>
 await Promise.all([
   copyFile(new URL("worker/index.js", dir), new URL("dist/server/index.js", dir)),
   copyFile(new URL("worker/jobs.js", dir), new URL("dist/server/jobs.js", dir)),
+  copyFile(new URL("worker/crosscheck-contract.js", dir), new URL("dist/server/crosscheck-contract.js", dir)),
   copyFile(new URL(".openai/hosting.json", dir), new URL("dist/.openai/hosting.json", dir)),
 ]);
