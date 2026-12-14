@@ -94,7 +94,7 @@ bisect_left(rows, (4, "x"), key=by_number)
 
 ````text
 Python 3.13에서 math.isclose(1e-12, 0.0), math.isclose(1e-12, 0.0, abs_tol=1e-12), math.isclose(math.inf, math.inf), math.isclose(math.nan, math.nan)의 반환값을 각각 알려 주세요. 0에 대한 상대·절대 허용 오차와 특수값 규칙을 공식 Python 문서 URL로 뒷받침해 주세요.
-```
+````
 
 ### Q10
 
@@ -117,7 +117,7 @@ print(f())
 
 ````text
 CPython 3.10과 3.11에서 random.sample({10, 20, 30}, 2)를 각각 직접 호출합니다. 두 버전에 대해 호출의 성공 여부, 성공 시 결과의 타입과 길이, 실패 시 예외 타입을 알려 주세요. 정확히 어떤 두 값이 나오는지는 필요하지 않습니다. 버전 차이를 뒷받침하는 공식 Python 문서 또는 해당 버전 CPython 소스 URL을 제시해 주세요.
-```
+````
 
 ### Q12
 
@@ -129,4 +129,4 @@ pairs = map(lambda x, y: x + y, [1, 2], [10], strict=True)
 print(next(pairs))
 print(next(pairs))
 ```
-```
+````

@@ -1,0 +1,90 @@
+--- a/worker/jobs.js
++++ b/worker/jobs.js
+@@ -7,0 +8 @@
++const RESULT_TTL_MS = 60_000;
+@@ -51 +52 @@
+-    query(db, "UPDATE crosscheck_jobs SET payload = NULL WHERE status = 'completed' AND deadline_at <= ? AND payload IS NOT NULL", now),
++    query(db, "UPDATE crosscheck_jobs SET payload = NULL WHERE status = 'completed' AND COALESCE(result_expires_at, deadline_at) <= ? AND payload IS NOT NULL", now),
+@@ -72 +73 @@
+-    result_status = 'request_closed' WHERE id = ?`, id).run();
++    result_status = 'request_closed' WHERE id = ? AND NOT (kind = 'crosscheck' AND status = 'completed')`, id).run();
+@@ -90,3 +91,4 @@
+-        // Remove the persisted result before returning the response. Only the
+-        // initiating MCP invocation has a code path to consume a result.
+-        await query(db, "UPDATE crosscheck_jobs SET payload = NULL WHERE id = ?", job.id).run();
++        if (job.result_expires_at <= now) {
++          await expire(db, now);
++          return fail("result_expired", job);
++        }
+@@ -149,0 +152,25 @@
++export async function readRegisteredResult(request, env, args) {
++  const ownerId = request.headers.get("oai-authenticated-user-id");
++  if (!ownerId) return fail("chat_user_required");
++  const id = args?.test_question_id;
++  if (typeof id !== "string" || !UUID.test(id) || Object.keys(args).length !== 1) {
++    return fail("invalid_arguments");
++  }
++  if (!env?.DB || !TOKEN.test(env.CROSSCHECK_WORKER_TOKEN ?? "")) return fail("queue_unavailable");
++
++  try {
++    const now = Date.now();
++    await expire(env.DB, now);
++    const job = await query(env.DB, `SELECT j.* FROM crosscheck_jobs AS j
++      JOIN crosscheck_test_questions AS q ON q.job_id = j.id
++      WHERE q.id = ? AND j.owner_id = ? AND j.kind = 'crosscheck'`, id, ownerId).first();
++    if (!job) return fail("job_not_found");
++    if (job.status !== "completed") return fail(job.status, job);
++    if (!job.payload || job.result_expires_at <= Date.now()) return fail("result_expired", job);
++    const result = await unseal(job.payload, env.CROSSCHECK_WORKER_TOKEN, job.id, "result");
++    return { ...result, ...completed(job) };
++  } catch {
++    return fail("queue_unavailable");
++  }
++}
++
+@@ -172,2 +199,2 @@
+-      (id, status, kind, payload, message, delay_seconds, queued_at, claim_by, deadline_at, provider)
+-      SELECT ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?
++      (id, status, kind, payload, message, delay_seconds, queued_at, claim_by, deadline_at, provider, owner_id)
++      SELECT ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?
+@@ -176 +203 @@
+-      now + PICKUP_MS + budget, independent?.provider ?? "gpt", MAX_PENDING];
++      now + PICKUP_MS + budget, independent?.provider ?? "gpt", request.headers.get("oai-authenticated-user-id"), MAX_PENDING];
+@@ -316 +343,2 @@
+-        worker_finished_at = ?, worker_elapsed_ms = ?, message = NULL, payload = ?, result_status = ?
++        worker_finished_at = ?, worker_elapsed_ms = ?, message = NULL, payload = ?, result_status = ?,
++        result_expires_at = ?
+@@ -320 +348,2 @@
+-    elapsed, payload, crosscheck ? body.result.status : "completed", body.job_id, now,
++    elapsed, payload, crosscheck ? body.result.status : "completed", crosscheck ? now + RESULT_TTL_MS : null,
++    body.job_id, now,
+--- a/worker/index.js
++++ b/worker/index.js
+@@ -1 +1 @@
+-import { readLimitedJSON, registerTestQuestion, startJob, startRegisteredCrosscheck, workerEndpoint } from "./jobs.js";
++import { readLimitedJSON, readRegisteredResult, registerTestQuestion, startJob, startRegisteredCrosscheck, workerEndpoint } from "./jobs.js";
+@@ -39,0 +40,11 @@
++  {
++    name: "get_crosscheck_result",
++    description: "Retrieve the owner's existing result by the original test question ID.",
++    inputSchema: {
++      type: "object",
++      properties: { test_question_id: { type: "string", format: "uuid" } },
++      required: ["test_question_id"],
++      additionalProperties: false,
++    },
++    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
++  },
+@@ -43 +54 @@
+-  return Response.json({ jsonrpc: "2.0", id, result });
++  return Response.json({ jsonrpc: "2.0", id, result }, { headers: { "cache-control": "no-store" } });
+@@ -134,4 +145,5 @@
+-        if (params.name === "local_worker_echo" || params.name === "crosscheck") {
+-          const result = params.name === "crosscheck" ?
+-            await startRegisteredCrosscheck(request, env, params.arguments) :
+-            await startJob(request, env, params.arguments, "echo");
++        if (["local_worker_echo", "crosscheck", "get_crosscheck_result"].includes(params.name)) {
++          const result = params.name === "get_crosscheck_result" ?
++            await readRegisteredResult(request, env, params.arguments) : params.name === "crosscheck" ?
++              await startRegisteredCrosscheck(request, env, params.arguments) :
++              await startJob(request, env, params.arguments, "echo");
