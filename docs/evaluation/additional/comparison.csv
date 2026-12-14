@@ -1,0 +1,13 @@
+id,category,first_chat,reviewer,reviewer_model_requested,effort_requested,web_requested,data_type,run_utc,chat_model_mode,a_status,a_correct,a_source,a_s,a_web_observed,b_status,b_correct,b_source,b_turn_s,b_total_s,b_web_observed,c_status,c_initial_evidence,c_initial_correct,c_initial_source,c_reviewer_correct,c_reviewer_source,c_final_correct,c_final_source,c_s,c_setup_s,c_mcp_s,c_web_observed,c_reviewer_web_observed,c_reviewer_model_observed,c_effort_observed,notes
+Q01,reasoning,AB,gpt,gpt-6.1-sol,medium,false,,,,not_run,,,,,not_run,,,,,,not_run,,,,,,,,,,,,,,,
+Q02,reasoning,AB,claude,claude-sonnet-5-5,medium,false,,,,not_run,,,,,not_run,,,,,,not_run,,,,,,,,,,,,,,,
+Q03,reasoning,C,gpt,gpt-6.1-sol,medium,false,,,,not_run,,,,,not_run,,,,,,not_run,,,,,,,,,,,,,,,
+Q04,programming,C,claude,claude-sonnet-5-5,medium,false,,,,not_run,,,,,not_run,,,,,,not_run,,,,,,,,,,,,,,,
+Q05,programming,AB,gpt,gpt-6.1-sol,medium,false,,,,not_run,,,,,not_run,,,,,,not_run,,,,,,,,,,,,,,,
+Q06,programming,AB,claude,claude-sonnet-5-5,medium,false,,,,not_run,,,,,not_run,,,,,,not_run,,,,,,,,,,,,,,,
+Q07,official_docs,C,gpt,gpt-6.1-sol,medium,true,,,,not_run,,,,,not_run,,,,,,not_run,,,,,,,,,,,,,,,
+Q08,official_docs,C,claude,claude-sonnet-5-5,medium,true,,,,not_run,,,,,not_run,,,,,,not_run,,,,,,,,,,,,,,,
+Q09,official_docs,AB,gpt,gpt-6.1-sol,medium,true,,,,not_run,,,,,not_run,,,,,,not_run,,,,,,,,,,,,,,,
+Q10,versions,AB,claude,claude-sonnet-5-5,medium,true,,,,not_run,,,,,not_run,,,,,,not_run,,,,,,,,,,,,,,,
+Q11,versions,C,gpt,gpt-6.1-sol,medium,true,,,,not_run,,,,,not_run,,,,,,not_run,,,,,,,,,,,,,,,
+Q12,versions,C,claude,claude-sonnet-5-5,medium,true,,,,not_run,,,,,not_run,,,,,,not_run,,,,,,,,,,,,,,,
