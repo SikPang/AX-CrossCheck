@@ -1,0 +1,11 @@
+{
+  "name": "crosscheck-poc-local",
+  "plugins": [
+    {
+      "name": "crosscheck-mcp-poc",
+      "source": {"source": "local", "path": "./plugins/crosscheck-mcp-poc"},
+      "policy": {"installation": "AVAILABLE", "authentication": "ON_INSTALL"},
+      "category": "Productivity"
+    }
+  ]
+}

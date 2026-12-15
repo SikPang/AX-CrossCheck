@@ -1,0 +1,16 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "crosscheck-mcp-poc",
+  "version": "0.2.3",
+  "description": "Cross-check public questions with an independent model on a personal subscription.",
+  "extensions": {
+    "com.openai": {
+      "requires_local_executor": true,
+      "interface": {
+        "displayName": "CrossCheck MCP PoC",
+        "shortDescription": "Get and verify a second opinion in Chat",
+        "category": "Productivity"
+      }
+    }
+  }
+}
