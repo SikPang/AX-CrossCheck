@@ -1,6 +1,6 @@
-# OpsPilot
+# CrossCheck AI
 
-OpsPilot은 주문과 결제 데이터의 정합성을 점검하는 업무 자동화 프로젝트예요. Day 1에서는 FastAPI 서버의 상태를 확인할 수 있어요.
+CrossCheck AI는 일반 ChatGPT의 최초 답변을 독립적인 GPT 또는 Claude 답변과 비교 검증하는 개인용 프로젝트예요. 현재 Day 2 설계 단계이며, 로컬 FastAPI 서버에서 `/health`로 실행 환경을 확인할 수 있어요.
 
 ## 설치 및 실행
 
@@ -21,7 +21,7 @@ curl -i http://127.0.0.1:8000/health
 ## 테스트 및 코드 검사
 
 ```sh
-uv run pytest
-uv run ruff check .
-uv run ruff format --check .
+uv run --locked pytest
+uv run ruff check app tests
+uv run ruff format --check app tests
 ```

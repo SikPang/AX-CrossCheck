@@ -50,6 +50,7 @@ Thumbs.db
 
 # AI local configuration
 AGENTS.md
+!/AGENTS.md
 AGENTS.override.md
 CLAUDE.local.md
 .claude/settings.local.json
