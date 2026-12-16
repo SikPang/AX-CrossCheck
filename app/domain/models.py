@@ -1,6 +1,6 @@
-from pydantic import BaseModel, ConfigDict, StrictBool, model_validator
+from pydantic import BaseModel, ConfigDict, StrictBool, model_validator, Field, field_validator
 from enum import StrEnum
-from typing import Self
+from typing import Self, Literal
 from uuid import UUID
 
 class Provider(StrEnum):
@@ -40,6 +40,19 @@ class VerifiedJobInput(BaseModel):
 
     job_id: UUID
     question: str
-    context: str
+    context: Literal[""]
     options: ProviderOptions
-    timeout_seconds: float
+    timeout_seconds: float = Field(
+        gt=0, le=90, strict=True, allow_inf_nan=False
+    )
+
+    @field_validator("question")
+    @classmethod
+    def validate_question(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Question must not be blank")
+
+        if len(value.encode("utf-8")) > 8192:
+            raise ValueError("Question exceeds 8192 bytes")
+
+        return value
