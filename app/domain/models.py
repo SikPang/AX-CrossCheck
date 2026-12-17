@@ -1,19 +1,7 @@
 from pydantic import BaseModel, ConfigDict, StrictBool, model_validator, Field, field_validator
-from enum import StrEnum
 from typing import Self, Literal
 from uuid import UUID
-
-class Provider(StrEnum):
-    GPT = "gpt"
-    CLAUDE = "claude"
-
-
-class ReasoningEffort(StrEnum):
-    LOW = "low"
-    MEDIUM = "medium"
-    HIGH = "high"
-    XHIGH = "xhigh"
-    MAX = "max"
+from app.domain.enums import Provider, ReasoningEffort, JobState, ProviderErrorCode
 
 class ProviderOptions(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -56,3 +44,75 @@ class VerifiedJobInput(BaseModel):
             raise ValueError("Question exceeds 8192 bytes")
 
         return value
+
+class WebToolEvent(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    tool_name: str
+    status: str
+    target_url: str | None = None
+
+
+class WebSource(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    title: str | None = None
+    url: str | None = None
+    source_type: str | None = None
+
+
+class WebEvidence(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    search_performed: StrictBool | None = None
+    page_fetch_performed: StrictBool | None = None
+
+    tool_events: list[WebToolEvent] = Field(default_factory=list)
+    sources: list[WebSource] = Field(default_factory=list)
+    claim_status: str | None = None
+
+class TokenUsage(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    input_tokens: int | None = Field(None, ge=0, strict=True)
+    output_tokens: int | None = Field(None, ge=0, strict=True)
+    total_tokens: int | None = Field(None, ge=0, strict=True)
+
+class ProviderResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    outcome: Literal["b_complete"] | ProviderErrorCode
+    error_code: ProviderErrorCode | None = None
+
+    evidence: WebEvidence = Field(default_factory=WebEvidence)
+    token_usage: TokenUsage | None = None
+
+    answer: str | None = None
+
+    requested_model: str
+    reported_model: str | None = None
+
+    requested_effort: ReasoningEffort
+    reported_effort: str | None = None
+
+    duration_seconds: float = Field(
+        ge=0, strict=True, allow_inf_nan=False
+    )
+
+    @model_validator(mode="after")
+    def validate_outcome(self) -> Self:
+        if self.outcome == "b_complete":
+            if not self.answer or not self.answer.strip():
+                raise ValueError("Success requires an answer")
+
+            if self.error_code is not None:
+                raise ValueError("Success cannot have an error")
+
+        else:
+            if not self.error_code or self.error_code != self.outcome:
+                raise ValueError("Failure requires a matching error code")
+
+            if self.answer is not None:
+                raise ValueError("Failure cannot have an answer")
+
+        return self
