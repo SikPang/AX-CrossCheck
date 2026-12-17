@@ -234,6 +234,7 @@ def test_success_result_preserves_answer_and_unreported_metadata(
     assert restored.outcome == "b_complete"
     assert restored.answer == answer
     assert restored.error_code is None
+    assert restored.contract_error is None
     assert restored.requested_model == "gpt-6.1-sol"
     assert restored.requested_effort is ReasoningEffort.HIGH
     assert restored.reported_model is None
@@ -384,6 +385,46 @@ def test_failure_result_round_trips_with_matching_error_code(
     assert payload["outcome"] == payload["error_code"] == code.value
     assert restored.outcome is restored.error_code is code
     assert restored.answer is None
+    assert restored.contract_error is None
+
+
+def test_failure_result_round_trips_with_primary_and_contract_errors(
+    result_data: dict[str, object],
+) -> None:
+    result = ProviderResult.model_validate(
+        {
+            **result_data,
+            "outcome": "usage_limit",
+            "error_code": "usage_limit",
+            "contract_error": "model_mismatch",
+        }
+    )
+    restored = ProviderResult.model_validate_json(result.model_dump_json())
+
+    assert restored.outcome is restored.error_code is ProviderErrorCode.USAGE_LIMIT
+    assert restored.contract_error is ProviderErrorCode.MODEL_MISMATCH
+    assert restored.answer is None
+
+
+@pytest.mark.parametrize(
+    ("outcome", "answer", "message"),
+    [
+        ("b_complete", "Answer", "Success cannot have an error"),
+        ("usage_limit", None, "Failure requires a matching error code"),
+    ],
+)
+def test_result_rejects_contract_error_without_primary_failure(
+    result_data: dict[str, object], outcome: str, answer: str | None, message: str
+) -> None:
+    with pytest.raises(ValidationError, match=message):
+        ProviderResult.model_validate(
+            {
+                **result_data,
+                "outcome": outcome,
+                "answer": answer,
+                "contract_error": "model_mismatch",
+            }
+        )
 
 
 @pytest.mark.parametrize(

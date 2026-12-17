@@ -104,6 +104,7 @@ class ProviderResult(BaseModel):
 
     outcome: Literal["b_complete"] | ProviderErrorCode
     error_code: ProviderErrorCode | None = None
+    contract_error: ProviderErrorCode | None = None
 
     evidence: WebEvidence = Field(default_factory=WebEvidence)
     token_usage: TokenUsage | None = None
@@ -124,7 +125,7 @@ class ProviderResult(BaseModel):
             if not self.answer or not self.answer.strip():
                 raise ValueError("Success requires an answer")
 
-            if self.error_code is not None:
+            if self.error_code is not None or self.contract_error is not None:
                 raise ValueError("Success cannot have an error")
 
         else:
