@@ -1,5 +1,6 @@
 from enum import StrEnum
 
+
 class Provider(StrEnum):
     GPT = "gpt"
     CLAUDE = "claude"
@@ -12,6 +13,7 @@ class ReasoningEffort(StrEnum):
     XHIGH = "xhigh"
     MAX = "max"
 
+
 class JobState(StrEnum):
     QUEUED = "queued"
     CLAIMED = "claimed"
@@ -19,6 +21,7 @@ class JobState(StrEnum):
     EXPIRED = "expired"
     TIMED_OUT = "timed_out"
     CANCELLED = "cancelled"
+
 
 class ProviderErrorCode(StrEnum):
     TIMEOUT = "timeout"

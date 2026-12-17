@@ -1,10 +1,29 @@
-from pydantic import BaseModel, ConfigDict, StrictBool, model_validator, Field, field_validator
-from typing import Self, Literal
+from typing import Annotated, Literal, Self
 from uuid import UUID
-from app.domain.enums import Provider, ReasoningEffort, JobState, ProviderErrorCode
+
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    field_validator,
+    model_validator,
+)
+
+from app.domain.enums import Provider, ProviderErrorCode, ReasoningEffort
+
+
+def validate_utf8(value: str) -> str:
+    value.encode("utf-8")
+    return value
+
+
+Utf8Text = Annotated[str, AfterValidator(validate_utf8)]
+
 
 class ProviderOptions(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", frozen=True)
 
     provider: Provider
     model: str
@@ -23,16 +42,15 @@ class ProviderOptions(BaseModel):
 
         return self
 
+
 class VerifiedJobInput(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", frozen=True)
 
     job_id: UUID
     question: str
     context: Literal[""]
     options: ProviderOptions
-    timeout_seconds: float = Field(
-        gt=0, le=90, strict=True, allow_inf_nan=False
-    )
+    timeout_seconds: float = Field(gt=0, le=90, strict=True, allow_inf_nan=False)
 
     @field_validator("question")
     @classmethod
@@ -45,8 +63,9 @@ class VerifiedJobInput(BaseModel):
 
         return value
 
+
 class WebToolEvent(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", frozen=True)
 
     tool_name: str
     status: str
@@ -54,32 +73,33 @@ class WebToolEvent(BaseModel):
 
 
 class WebSource(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", frozen=True)
 
-    title: str | None = None
-    url: str | None = None
-    source_type: str | None = None
+    title: Utf8Text | None = None
+    url: Utf8Text | None = None
 
 
 class WebEvidence(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", frozen=True)
 
     search_performed: StrictBool | None = None
     page_fetch_performed: StrictBool | None = None
 
-    tool_events: list[WebToolEvent] = Field(default_factory=list)
-    sources: list[WebSource] = Field(default_factory=list)
+    tool_events: tuple[WebToolEvent, ...] = ()
+    sources: tuple[WebSource, ...] = ()
     claim_status: str | None = None
 
+
 class TokenUsage(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", frozen=True)
 
     input_tokens: int | None = Field(None, ge=0, strict=True)
     output_tokens: int | None = Field(None, ge=0, strict=True)
     total_tokens: int | None = Field(None, ge=0, strict=True)
 
+
 class ProviderResult(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", frozen=True)
 
     outcome: Literal["b_complete"] | ProviderErrorCode
     error_code: ProviderErrorCode | None = None
@@ -87,17 +107,15 @@ class ProviderResult(BaseModel):
     evidence: WebEvidence = Field(default_factory=WebEvidence)
     token_usage: TokenUsage | None = None
 
-    answer: str | None = None
+    answer: Utf8Text | None = None
 
     requested_model: str
-    reported_model: str | None = None
+    reported_model: Utf8Text | None = None
 
     requested_effort: ReasoningEffort
-    reported_effort: str | None = None
+    reported_effort: Utf8Text | None = None
 
-    duration_seconds: float = Field(
-        ge=0, strict=True, allow_inf_nan=False
-    )
+    duration_seconds: float = Field(ge=0, strict=True, allow_inf_nan=False)
 
     @model_validator(mode="after")
     def validate_outcome(self) -> Self:
@@ -116,3 +134,11 @@ class ProviderResult(BaseModel):
                 raise ValueError("Failure cannot have an answer")
 
         return self
+
+    @field_validator("answer")
+    @classmethod
+    def validate_answer(cls, value: str | None) -> str | None:
+        if value is not None:
+            value.encode("utf-8")
+
+        return value
