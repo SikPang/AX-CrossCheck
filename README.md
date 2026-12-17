@@ -1,6 +1,16 @@
 # CrossCheck AI
 
-CrossCheck AI는 일반 ChatGPT의 최초 답변을 독립적인 GPT 또는 Claude 답변과 비교 검증하는 개인용 프로젝트예요. 현재 Day 2 설계 단계이며, 로컬 FastAPI 서버에서 `/health`로 실행 환경을 확인할 수 있어요.
+CrossCheck AI는 일반 ChatGPT의 최초 답변을 독립적인 GPT 또는 Claude 답변과 비교 검증하는 개인용 프로젝트예요.
+
+## 진행 상황
+
+Day 3에서 도메인 모델과 오류 계약, `ProviderPort`, `MockProvider`를 구현했어요.
+
+- Job 입력은 빈 컨텍스트와 질문의 UTF-8 8,192바이트 제한을 검사하고, 공백과 줄바꿈을 포함한 원문을 보존해요.
+- 불변 모델로 성공·실패 결과의 일관성을 검사하고, Provider가 보고하지 않은 모델·추론 강도·토큰 사용량은 `None`으로 유지해요.
+- 로컬 단위 테스트에서 Mock의 성공·실패, 호출자 타임아웃, 취소 전파를 확인했어요.
+
+다음 단계는 Provider 선택, 실행 예산, 결과 검증을 담당하는 Orchestrator예요.
 
 ## 설치 및 실행
 
