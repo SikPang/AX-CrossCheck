@@ -42,9 +42,7 @@ INVALID_REFRESH = {
 
 
 class ProbeError(Exception):
-    def __init__(
-        self, stage: str, code: str, status: int | None = None, request_id: str = ""
-    ) -> None:
+    def __init__(self, stage: str, code: str, status: int | None = None, request_id: str = "") -> None:  # fmt: skip
         self.code = code
         self.status = status
         details = [f"[{stage}] {code}"]
