@@ -276,6 +276,11 @@ def test_result_distinguishes_reported_values_from_missing_metadata(
     ("metadata", "location"),
     [
         pytest.param(
+            {"requested_model": "invalid\ud800"},
+            ("requested_model",),
+            id="requested-model",
+        ),
+        pytest.param(
             {"reported_model": "invalid\ud800"},
             ("reported_model",),
             id="reported-model",
@@ -295,6 +300,16 @@ def test_result_distinguishes_reported_values_from_missing_metadata(
             ("evidence", "sources", 0, "url"),
             id="source-url",
         ),
+        pytest.param(
+            {"evidence": {"sources": [{"source_type": "invalid\ud800"}]}},
+            ("evidence", "sources", 0, "source_type"),
+            id="source-type",
+        ),
+        pytest.param(
+            {"evidence": {"claim_status": "invalid\udfff"}},
+            ("evidence", "claim_status"),
+            id="claim-status",
+        ),
     ],
 )
 def test_result_rejects_metadata_that_cannot_be_encoded_as_utf8(
@@ -307,7 +322,30 @@ def test_result_rejects_metadata_that_cannot_be_encoded_as_utf8(
             {**result_data, "outcome": "b_complete", "answer": "Answer", **metadata}
         )
 
-    assert [item["loc"] for item in error.value.errors()] == [location]
+    assert [(item["loc"], item["type"]) for item in error.value.errors()] == [
+        (location, "value_error")
+    ]
+
+
+@pytest.mark.parametrize("field", ["tool_name", "status", "target_url"])
+def test_result_rejects_web_tool_event_fields_that_cannot_be_encoded_as_utf8(
+    result_data: dict[str, object], field: str
+) -> None:
+    event = {"tool_name": "web_search", "status": "completed", field: "invalid\ud800"}
+
+    with pytest.raises(ValidationError) as error:
+        ProviderResult.model_validate(
+            {
+                **result_data,
+                "outcome": "b_complete",
+                "answer": "Answer",
+                "evidence": {"tool_events": [event]},
+            }
+        )
+
+    assert [(item["loc"], item["type"]) for item in error.value.errors()] == [
+        (("evidence", "tool_events", 0, field), "value_error")
+    ]
 
 
 def test_result_preserves_valid_unicode_source_metadata_through_json(
@@ -315,18 +353,22 @@ def test_result_preserves_valid_unicode_source_metadata_through_json(
 ) -> None:
     title = "참고 자료 cafe\u0301 😀"
     url = "https://example.test/자료"
+    source_type = "공식 문서"
     result = ProviderResult.model_validate(
         {
             **result_data,
             "outcome": "b_complete",
             "answer": "Answer",
-            "evidence": {"sources": [{"title": title, "url": url}]},
+            "evidence": {
+                "sources": [{"title": title, "url": url, "source_type": source_type}]
+            },
         }
     )
     restored = ProviderResult.model_validate_json(result.model_dump_json())
 
     assert restored.evidence.sources[0].title == title
     assert restored.evidence.sources[0].url == url
+    assert restored.evidence.sources[0].source_type == source_type
 
 
 @pytest.mark.parametrize("code", list(ProviderErrorCode))

@@ -67,9 +67,9 @@ class VerifiedJobInput(BaseModel):
 class WebToolEvent(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    tool_name: str
-    status: str
-    target_url: str | None = None
+    tool_name: Utf8Text
+    status: Utf8Text
+    target_url: Utf8Text | None = None
 
 
 class WebSource(BaseModel):
@@ -77,6 +77,7 @@ class WebSource(BaseModel):
 
     title: Utf8Text | None = None
     url: Utf8Text | None = None
+    source_type: Utf8Text | None = None
 
 
 class WebEvidence(BaseModel):
@@ -87,7 +88,7 @@ class WebEvidence(BaseModel):
 
     tool_events: tuple[WebToolEvent, ...] = ()
     sources: tuple[WebSource, ...] = ()
-    claim_status: str | None = None
+    claim_status: Utf8Text | None = None
 
 
 class TokenUsage(BaseModel):
@@ -109,7 +110,7 @@ class ProviderResult(BaseModel):
 
     answer: Utf8Text | None = None
 
-    requested_model: str
+    requested_model: Utf8Text
     reported_model: Utf8Text | None = None
 
     requested_effort: ReasoningEffort
@@ -134,11 +135,3 @@ class ProviderResult(BaseModel):
                 raise ValueError("Failure cannot have an answer")
 
         return self
-
-    @field_validator("answer")
-    @classmethod
-    def validate_answer(cls, value: str | None) -> str | None:
-        if value is not None:
-            value.encode("utf-8")
-
-        return value
