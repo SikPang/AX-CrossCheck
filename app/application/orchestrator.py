@@ -1,10 +1,14 @@
 import asyncio
 from time import perf_counter
-from urllib.parse import urlsplit
 
 from app.application.ports import ProviderPort
 from app.domain.enums import Provider, ProviderErrorCode
-from app.domain.models import ProviderResult, VerifiedJobInput, WebEvidence
+from app.domain.models import (
+    ProviderResult,
+    VerifiedJobInput,
+    WebEvidence,
+    is_identifiable_web_url,
+)
 
 
 class Orchestrator:
@@ -161,25 +165,4 @@ class Orchestrator:
             ):
                 return False
 
-        return any(
-            Orchestrator._identifiable_url(source.url) for source in evidence.sources
-        )
-
-    @staticmethod
-    def _identifiable_url(url: str | None) -> bool:
-        if (
-            not url
-            or len(url) > 4096
-            or any(char.isspace() or ord(char) < 32 for char in url)
-        ):
-            return False
-
-        try:
-            parsed = urlsplit(url)
-            return bool(
-                parsed.scheme in {"http", "https"}
-                and parsed.hostname
-                and parsed.username is None
-            )
-        except ValueError:
-            return False
+        return any(is_identifiable_web_url(source.url) for source in evidence.sources)

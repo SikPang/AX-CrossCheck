@@ -1,4 +1,5 @@
 from typing import Annotated, Literal, Self
+from urllib.parse import urlsplit
 from uuid import UUID
 
 from pydantic import (
@@ -78,6 +79,25 @@ class WebSource(BaseModel):
     title: Utf8Text | None = None
     url: Utf8Text | None = None
     source_type: Utf8Text | None = None
+
+
+def is_identifiable_web_url(url: str | None) -> bool:
+    if (
+        not url
+        or len(url) > 4096
+        or any(char.isspace() or ord(char) < 32 for char in url)
+    ):
+        return False
+
+    try:
+        parsed = urlsplit(validate_utf8(url))
+        return bool(
+            parsed.scheme in {"http", "https"}
+            and parsed.hostname
+            and parsed.username is None
+        )
+    except ValueError:
+        return False
 
 
 class WebEvidence(BaseModel):
