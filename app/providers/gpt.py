@@ -76,6 +76,7 @@ class _StreamOutput:
     web_calls: dict[str | int, dict[str, object]] = field(default_factory=dict)
     messages: list[dict[str, object]] = field(default_factory=list)
 
+    # 같은 ID의 웹 호출 상태와 액션을 병합. 나중 이벤트에서 빠진 출처는 앞선 기록 유지.
     def record_item(self, item: dict[str, object]) -> None:
         if item.get("type") == "message":
             self.messages.append(item)
@@ -96,6 +97,7 @@ class _StreamOutput:
             if isinstance(status, str) and status:
                 call["status"] = status
 
+    # 서로 다른 출력의 텍스트 조각이 섞여 도착해도 복원할 수 있도록 인덱스 쌍별로 수집.
     def record_delta(self, event: dict[str, object]) -> None:
         output_index = event.get("output_index", 0)
         content_index = event.get("content_index", 0)
@@ -118,6 +120,8 @@ class GPTProvider:
         self._client = client
         self._get_access_token = get_access_token
 
+    # 주입받은 토큰을 확인한 뒤 요청 1회 실행. 확정된 응답과 관측 자료를 공통 결과로 조립.
+    # HTTP·SSE 실패는 공통 오류로 변환. 호출자 취소는 스트림 정리 후 전파.
     async def execute(self, job: VerifiedJobInput) -> ProviderResult:
         started = perf_counter()
         try:
@@ -169,6 +173,8 @@ class GPTProvider:
         )
 
 
+# 등록 질문을 그대로 넣고 모델·추론 강도와 store=False 지정.
+# 웹 옵션이 켜진 경우에만 검색 도구와 출처 반환 요청 추가.
 def build_payload(job: VerifiedJobInput) -> dict[str, object]:
     payload: dict[str, object] = {
         "model": job.options.model,
@@ -189,6 +195,7 @@ def build_payload(job: VerifiedJobInput) -> dict[str, object]:
     return payload
 
 
+# UTF-8 문자나 CRLF가 조각 경계에서 잘려도 줄 끝까지 모아 디코딩.
 async def _sse_lines(chunks: AsyncIterable[bytes]) -> AsyncIterator[str]:
     pending = bytearray()
     first_line = True
@@ -214,6 +221,8 @@ async def _sse_lines(chunks: AsyncIterable[bytes]) -> AsyncIterator[str]:
         yield pending.decode("utf-8")
 
 
+# 여러 data: 줄을 빈 줄까지 모아 JSON 이벤트 하나로 파싱.
+# [DONE]은 읽기 종료 신호. 응답 완료 판정은 collect_completed_response 담당.
 async def iter_sse_events(
     lines: AsyncIterable[str],
 ) -> AsyncIterator[dict[str, object]]:
@@ -238,10 +247,11 @@ async def iter_sse_events(
         raise ValueError("Incomplete SSE event")
 
 
+# OpenAI에 질문을 보내고 생성 중인 응답을 받음
+# 요청별 인증을 사용하고, 읽는 도중 연결이 끊기면 미완료로 분류.
 async def stream_events(
     client: httpx.AsyncClient, job: VerifiedJobInput, access_token: str
 ) -> AsyncIterator[dict[str, object]]:
-    # Construct each request independently of the client's cookies, headers and params.
     request = httpx.Request(
         "POST",
         "https://api.openai.com/v1/responses",
@@ -270,6 +280,8 @@ async def stream_events(
             raise _ResponseFailure(ProviderErrorCode.INCOMPLETE_RESPONSE) from None
 
 
+# SSE 이벤트를 순차적으로 확인하다가 전체 응답 생성이 완료되면 최종 응답 데이터를 반환
+# OpenAI 공식 문서에서도 response.completed를 수신하기 전까지 스트리밍 텍스트를 확정된 결과로 취급하지 않도록 안내
 async def collect_completed_response(
     events: AsyncIterable[dict[str, object]],
 ) -> tuple[dict[str, object], _StreamOutput]:
@@ -320,6 +332,8 @@ def _message_content(item: dict[str, object]) -> list[dict[str, object]]:
     return content
 
 
+# 최종 응답 JSON에서 AI가 생성한 답변 텍스트만 추출
+# OpenAI의 output에는 답변 텍스트뿐 아니라 추론 및 웹 도구 실행 정보도 포함될 수 있어서 메시지의 output_text만 추출
 def extract_answer(output: list[dict[str, object]], observed: _StreamOutput) -> str:
     parts: list[str] = []
     refusal = False
@@ -341,6 +355,8 @@ def extract_answer(output: list[dict[str, object]], observed: _StreamOutput) -> 
     return answer
 
 
+# OpenAI의 응답 형식을 기존 Orchestrator가 사용하는 공통 결과 모델로 변환
+# 중간 웹 기록에 최종 응답을 합치고 요청값과 실제 보고값을 분리. 미보고 사용량은 None 유지.
 def build_result(
     job: VerifiedJobInput,
     response: dict[str, object],
@@ -387,6 +403,7 @@ def build_result(
     )
 
 
+# OpenAI가 반환한 출처 목록을 내부 WebSource 객체 목록으로 변환
 def extract_sources(rows: object, source_type: str) -> list[WebSource]:
     if not isinstance(rows, list):
         return []
@@ -410,6 +427,8 @@ def extract_sources(rows: object, source_type: str) -> list[WebSource]:
     return sources
 
 
+# API 응답 전체에서 웹 도구 실행 기록과 출처를 찾아 하나의 WebEvidence로 합침
+# 도구 출처와 답변 인용을 구분하고 같은 URL·출처 유형의 중복 제거.
 def extract_web_evidence(observed: _StreamOutput) -> WebEvidence:
     events: list[WebToolEvent] = []
     sources: list[WebSource] = []
@@ -470,10 +489,12 @@ def extract_web_evidence(observed: _StreamOutput) -> WebEvidence:
     )
 
 
+# OpenAI가 반환한 HTTP 상태 코드를 프로젝트의 공통 오류 코드로 변환
 def map_http_error(status: int) -> ProviderErrorCode:
     return _HTTP_ERRORS.get(status, ProviderErrorCode.MODEL_CALL_FAILED)
 
 
+# HTTP 오류 본문에서 알려진 코드를 우선 확인. 읽기·파싱 실패나 크기 초과 시 상태 코드로 판정.
 async def _read_http_error(response: httpx.Response) -> ProviderErrorCode:
     fallback = map_http_error(response.status_code)
     if response.status_code < 400:
@@ -494,6 +515,7 @@ async def _read_http_error(response: httpx.Response) -> ProviderErrorCode:
     return fallback
 
 
+# HTTP와 SSE의 오류 코드 해석을 공통화. 오류 파라미터로 미지원 모델과 추론 강도 구분.
 def _map_provider_error(error: object) -> ProviderErrorCode | None:
     if isinstance(error, str):
         return _PROVIDER_ERRORS.get(error)
@@ -514,6 +536,7 @@ def _map_provider_error(error: object) -> ProviderErrorCode | None:
     return None
 
 
+# SSE 이벤트의 응답 내부 오류, 미완료 사유, 이벤트 자체 오류를 순서대로 확인해 분류.
 def _map_sse_error(event: dict[str, object], kind: str) -> ProviderErrorCode:
     response = event.get("response")
     if isinstance(response, dict):
