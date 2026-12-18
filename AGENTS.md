@@ -8,6 +8,9 @@ CrossCheck AI는 실제 일반 ChatGPT(A)의 최초 답변을 독립 GPT 또는 
 - 기술 스택, 모듈 경계, 데이터 계약 및 정책안: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - 전체 일정: [포트폴리오 개발계획서](docs/CrossCheck_AI_포트폴리오_개발계획서.docx)
 - PoC 근거와 검증 한계: [poc/POC_FINAL_REPORT.md](poc/POC_FINAL_REPORT.md), [추가 검증 보고서](docs/evaluation/additional/README.md)
+- 주차별 개발·학습 진행 및 인수인계: [docs/learning/](docs/learning/) (첫 주: [week1.md](docs/learning/week1.md)).
+
+개발·학습 이어가기 전에 docs/learning/에서 가장 최근에 기록된 weekN.md를 확인하고, 기준 문서와 실제 코드 상태를 대조하여 다음 미완료 단계부터 진행한다. 이전 주차의 결정을 임의로 되돌리거나 이미 완료한 학습·실험을 반복하지 않는다. 주차 종료 또는 사용자 요청 시 해당 주차의 weekN.md에 실제 진행·학습 내용, 설계 변경 이유, 검증 근거·한계 및 다음 단계를 기록한다. 다음 주차 파일은 해당 주차의 진행 내용이 생겼을 때 작성하며 학습 기록은 설계 기준을 대체하지 않는다.
 
 요구사항 및 아키텍처 문서는 정식 설계 기준이며 PoC 성공을 정식 구현 완료로 간주하지 않는다. 문서의 과거 단계 표기는 당시 상태를 나타낸다. 새로운 사용자 결정과 기준 문서가 충돌하면 차이와 영향을 알리고 필요한 문서 갱신을 제안한다.
 
