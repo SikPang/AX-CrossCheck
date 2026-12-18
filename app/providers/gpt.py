@@ -7,6 +7,7 @@ from time import perf_counter
 
 import httpx
 
+from app.auth.errors import AuthError, AuthErrorCode
 from app.domain.enums import ProviderErrorCode
 from app.domain.models import (
     ProviderResult,
@@ -135,6 +136,13 @@ class GPTProvider:
             async with aclosing(stream_events(self._client, job, token)) as events:
                 response, observed = await collect_completed_response(events)
             return build_result(job, response, observed, perf_counter() - started)
+        except AuthError as error:
+            code = (
+                ProviderErrorCode.TIMEOUT
+                if error.code is AuthErrorCode.AUTH_TIMEOUT
+                else ProviderErrorCode.AUTHENTICATION_FAILED
+            )
+            return self._failure(job, code, started)
         except _ResponseFailure as error:
             return self._failure(job, error.code, started)
         except httpx.HTTPStatusError as error:
