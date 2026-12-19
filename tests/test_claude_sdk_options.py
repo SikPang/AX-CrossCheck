@@ -83,6 +83,11 @@ def test_build_sdk_options_preserves_request_and_isolation_settings(
     assert options.setting_sources == []
     assert options.skills == []
     assert options.extra_args["disable-slash-commands"] is None
+    assert options.extra_args["no-session-persistence"] is None
+    assert options.extra_args["no-chrome"] is None
+    assert options.fallback_model is None
+    assert options.session_store is None
+    assert options.add_dirs == []
     assert options.continue_conversation is False
     assert options.resume is None
     assert options.session_id is None
